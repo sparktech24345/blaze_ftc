@@ -236,6 +236,7 @@ impl Robot {
                         Some(data)
                     }
                     Some(it) => {
+                        crate::threads::diagnostics::bulk_handler_dispatched();
                         for x in 0..self.hub_0_handlers.len() {
                             Self::catch_user_function(|| self.hub_0_handlers[x].lock().expect("failed to lock hub0 handler").update(&self, &it),
                                                       || format!("hub 0 handler {}", x), &self.telemetry);
@@ -261,6 +262,7 @@ impl Robot {
                         Some(data.unwrap())
                     }
                     Some(it) => {
+                        crate::threads::diagnostics::bulk_handler_dispatched();
                         for x in 0..self.hub_1_handlers.len() {
                             Self::catch_user_function(|| self.hub_1_handlers[x].lock().expect("failed to lock hub1 handler").update(&self, &it),
                                                       || format!("hub 1 handler {}", x), &self.telemetry);

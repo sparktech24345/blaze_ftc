@@ -15,6 +15,7 @@ use std::task::ready;
 use std::thread;
 use std::time::Duration;
 use spin_sleep::sleep;
+use crate::threads::diagnostics;
 
 pub fn start_usb_write_thread() -> Sender<Packets> {
     let (tx, rx) = unbounded();
@@ -38,6 +39,7 @@ pub fn start_usb_write_thread() -> Sender<Packets> {
 fn do_write_thread(env: &mut Env, tx: &mut Receiver<Packets>, class: &JClass, vec: &mut Vec<u8>) {
     let packets = tx.recv().expect("packet write thread no channel");
     let packets_len = packets.len();
+    let write_summary = diagnostics::summarize_packet_write(&packets);
     let mut bytes = 0;
     let mut buf = vec.as_mut_slice();
     for i in packets {
@@ -46,6 +48,7 @@ fn do_write_thread(env: &mut Env, tx: &mut Receiver<Packets>, class: &JClass, ve
         bytes += add;
     }
     log::trace!("usb writing {} packets as {} bytes", packets_len, bytes);
+    diagnostics::usb_write_started(bytes);
     let arr = env.byte_array_from_slice(&vec[0..bytes]).expect("could not create byte array from slice");
     //    public static void writeToUsb(byte[] b, int bytes)
     env.call_static_method(class,
@@ -53,9 +56,11 @@ fn do_write_thread(env: &mut Env, tx: &mut Receiver<Packets>, class: &JClass, ve
                                         jni_sig!("([B)V"),
                                         &[JValue::Object(&arr)])
         .expect("call to writeToUsb fail - usb jni");
+    diagnostics::usb_write_finished(write_summary);
     env.delete_local_ref(arr);
 }
 pub fn start_usb_read_thread() -> Receiver<Packet> {
+    diagnostics::start();
     let (tx, rx) = unbounded();
     thread::spawn(move || {
         let vm = JAVA_VM.get().unwrap();
@@ -74,7 +79,10 @@ pub fn start_usb_read_thread() -> Receiver<Packet> {
                 let pack: Option<Packet> = do_read_thread(env, &blazeftc_class, &mut bytes, &bytes_buffer, &mut assume_locked);
                 match pack {
                     None => {log::info!("usb read thread derailed!!!"); assume_locked = false;}
-                    Some(it) => {tx.send(it).expect("usb read could not send");}
+                    Some(it) => {
+                        diagnostics::usb_packet_received(&it);
+                        tx.send(it).expect("usb read could not send");
+                    }
                 }
             }
         });
@@ -120,6 +128,7 @@ fn do_read_thread(env: &mut Env, blazeftc: &JClass, vec: &mut [u8], bytes: &JByt
     pack
 }
 fn do_read(env: &mut Env, blaze: &JClass, vec: &mut [u8], bytes: &JByteArray, pos: usize, len: usize) {
+    diagnostics::usb_read_started(pos, len);
     match env.call_static_method(blaze,
                                      jni_str!("readFromUsbExact"),
                                      jni_sig!("([BII)V"),
@@ -133,6 +142,7 @@ fn do_read(env: &mut Env, blaze: &JClass, vec: &mut [u8], bytes: &JByteArray, po
             for i in 0..len {
                 vec[pos + i] = it[i] as u8
             }
+            diagnostics::usb_read_finished();
         }
         Err(it) => {
             log::info!("ERROR: failed on USB read: {}", it);

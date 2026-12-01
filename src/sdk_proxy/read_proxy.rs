@@ -70,6 +70,7 @@ pub fn generate_read_sdk_proxy(
                 //so we're choosing which one to use, pretty much
                 match reference {
                     None => {
+                        crate::threads::diagnostics::proxy_packet_forwarded(&d);
                         log::trace!(
                             "forwarding message from proxy to our code id:{},cmd:{}",
                             d.reference_number,

@@ -53,10 +53,13 @@ where
                     x[0].packet_length,
                     x[0].payload_data
                 );
+                let summary = crate::threads::diagnostics::summarize_packet_write(&x);
                 let datas: Vec<u8> = Packet::conv_byte_vec(x);
                 log::trace!("-EVADEBUG- write bytes to lynx: {:?}", datas);
                 let len = datas.len();
+                crate::threads::diagnostics::uart_write_started(len);
                 port.write_all(datas.as_slice()).unwrap();
+                crate::threads::diagnostics::uart_write_finished(summary);
 
                 lens[lens_id % lens.len()] = (Instant::now(), len);
                 lens_id += 1;

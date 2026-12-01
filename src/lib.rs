@@ -136,6 +136,7 @@ fn call_close_object(env: &mut Env) {
 //dev.anygeneric.blazeftc
 pub static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
 fn setup_port(port: impl AsRef<Path>) -> (Sender<Packets>, Receiver<Packet>, Proxy) {
+    crate::threads::diagnostics::start();
     let mut port = SerialPort::open(port, |mut settings: Settings| {
         settings.set_raw();
         settings.set_stop_bits(StopBits::One);
@@ -161,6 +162,7 @@ fn setup_port(port: impl AsRef<Path>) -> (Sender<Packets>, Receiver<Packet>, Pro
     Proxy::new(write_tx, read_rx, &RUNNING, 0)
 }
 fn setup_usb_port() -> (Sender<Packets>, Receiver<Packet>, Proxy) {
+    crate::threads::diagnostics::start();
     let write_tx = start_usb_write_thread();
     let read_rx = start_usb_read_thread();
     Proxy::new(write_tx, read_rx, &RUNNING, 1)

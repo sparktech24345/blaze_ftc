@@ -90,7 +90,7 @@ impl JNICrossPinpointHandler {
         let (resend_tx, resend_rx) = unbounded();
         let (kill_tx, kill_rx) = unbounded();
         robot.add_kill_signal_sender(kill_tx);
-        spawn_java_thread(name, resend_tx, snapshot_rx, kill_rx);
+        spawn_java_thread(name, resend_tx, snapshot_rx, kill_rx, false);
         JNICrossPinpointHandler { snapshot_tx, resend_rx, sending: true, datas: 0, scheduled }
     }
 }
@@ -167,7 +167,7 @@ impl JNICrossOctoQuadHandler {
         let (resend_tx, resend_rx) = unbounded();
         let (kill_tx, kill_rx) = unbounded();
         robot.add_kill_signal_sender(kill_tx);
-        spawn_java_thread(name, resend_tx, snapshot_rx, kill_rx);
+        spawn_java_thread(name, resend_tx, snapshot_rx, kill_rx, false);
         Self { snapshot_tx, resend_rx, sending: true, datas: 0, scheduled }
     }
 }
@@ -189,9 +189,12 @@ impl BulkReadHandler for JNICrossBulkReadHandler {
         if self.sending && !self.scheduled {
             self.hub.send_bulk_read();
         }
-        if let Err(it) =  self.bulk_data_tx.send((*data).clone()) {
-            log::info!("snapshot tx null!!! ignoring... {}", it);
-            //self.sending = false;
+        match self.bulk_data_tx.send((*data).clone()) {
+            Ok(()) => crate::threads::diagnostics::bulk_callback_enqueued(),
+            Err(it) => {
+                log::info!("snapshot tx null!!! ignoring... {}", it);
+                //self.sending = false;
+            }
         }
         self.datas += 1;
     }
@@ -239,7 +242,7 @@ impl JNICrossBulkReadHandler {
         let (resend_tx, resend_rx) = unbounded();
         let (kill_tx, kill_rx) = unbounded();
         robot.add_kill_signal_sender(kill_tx);
-        spawn_java_thread(name, resend_tx, bulk_data_rx, kill_rx);
+        spawn_java_thread(name, resend_tx, bulk_data_rx, kill_rx, true);
         Self { bulk_data_tx, resend_rx, sending: true, datas: 0, hub, scheduled }
     }
 }
@@ -265,13 +268,13 @@ fn handle_keep_sending(resend_rx: &Receiver<bool>, sending: &mut bool) {
         }
     }
 }
-fn spawn_java_thread<T>(name: String, resend_tx: Sender<bool>, data_rx: Receiver<T>, kill_rx: Receiver<()>) where T: Into<Vec<u8>> + Send + Debug + 'static {
+fn spawn_java_thread<T>(name: String, resend_tx: Sender<bool>, data_rx: Receiver<T>, kill_rx: Receiver<()>, is_bulk_callback: bool) where T: Into<Vec<u8>> + Send + Debug + 'static {
     let _ = thread::spawn(move || {
         catch(move || {
             log::info!("spawning java talk thread... br");
             let vm = JAVA_VM.get().unwrap();
             log::info!("java br thread result: {:?}", vm.attach_current_thread(move |env: &mut Env| -> Result<(), Error> {
-                    java_thread(env, name, resend_tx, data_rx, kill_rx);
+                    java_thread(env, name, resend_tx, data_rx, kill_rx, is_bulk_callback);
                     log::info!("java br thread shutting down...");
                     Ok(())
                 }));
@@ -279,7 +282,7 @@ fn spawn_java_thread<T>(name: String, resend_tx: Sender<bool>, data_rx: Receiver
         }, "java closure thread");
     });
 }
-fn java_thread<T>(env: &mut Env, name: String, resend_tx: Sender<bool>, data_rx: Receiver<T>, kill_rx: Receiver<()>) where T: Into<Vec<u8>> + Send + Debug + 'static {
+fn java_thread<T>(env: &mut Env, name: String, resend_tx: Sender<bool>, data_rx: Receiver<T>, kill_rx: Receiver<()>, is_bulk_callback: bool) where T: Into<Vec<u8>> + Send + Debug + 'static {
     log::info!("running java thread!!!");
     let resend_tx = resend_tx;//force keep it? idk.
     let object: &JObject = BLAZEFTC_CLASS.get().unwrap().as_obj();
@@ -330,6 +333,9 @@ fn java_thread<T>(env: &mut Env, name: String, resend_tx: Sender<bool>, data_rx:
                             &[JValue::Object(&jstr), JValue::Object(&arr)])
                         .expect("call to sendBytes fail - pinpoint jni")
                         .l().expect("could not get obj from sendBytes - pinpoint jni");
+                    if is_bulk_callback {
+                        crate::threads::diagnostics::bulk_callback_completed();
+                    }
                     let output = JByteArray::cast_local(env, output)
                         .expect("could not get bytes - pinpoint jni");
                     let byte_len = output.len(env).expect("could not get byte len");

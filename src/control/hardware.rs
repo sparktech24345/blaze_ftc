@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicPtr, AtomicU32, 
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use atomptr::AtomPtr;
-use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender, TrySendError};
 use num_traits::real::Real;
 use wait_on_address::AtomicWait;
 use crate::control::hardware::Direction::{Backwards, Forwards};
@@ -112,19 +112,27 @@ impl LynxHub {
     }
     pub fn notify_receive_packet(&'static self, pack: &Packet) {
         if let Some(w) = &self.is_over_rs {
-            if w.0.is_full() {
-                log::info!("already have data in rs485 unblocker!")
-            } else {
-                w.0.send(()).expect("could not send rs485 unblocker");
-            }
-            log::trace!("notify all called! is full? {}", w.0.is_full());
+            let token_already_full = match w.0.try_send(()) {
+                Ok(()) => false,
+                Err(TrySendError::Full(())) => {
+                    log::info!("already have data in rs485 unblocker!");
+                    true
+                }
+                Err(TrySendError::Disconnected(())) => {
+                    panic!("could not send rs485 unblocker: disconnected");
+                }
+            };
+            crate::threads::diagnostics::rs485_packet_received(pack, token_already_full);
+            log::trace!("RS485 received packet; token_already_full={}", token_already_full);
             self.last_packet_rec.swap((pack.clone(), Instant::now()));
         }
     }
     pub fn notify_send_packet(&'static self, pck: &Packet) {
         if let Some(w) = &self.is_over_rs {
             log::trace!("maybe going to wait on rs485, nm:{}, data:{}", pck.message_number, pck.payload_data);
-            match w.1.recv_timeout(Duration::from_millis(25)) {
+            let wait_result = w.1.recv_timeout(Duration::from_millis(25));
+            crate::threads::diagnostics::rs485_send_wait(pck, wait_result.is_err());
+            match wait_result {
                 Ok(_) => {}
                 Err(it) => {
                     let last_reset = self.last_lockout_reset.swap(Instant::now());
@@ -132,9 +140,11 @@ impl LynxHub {
                     let last_rec = self.last_packet_rec.get_ref();
                     log::info!("Error trying to send on RS485! {}, us: {}, last packet: {}, elapsed: {} ms, last packet rec: {}, elapsed: {}", it, pck, last.0, last.1.elapsed().as_millis(), last_rec.0, last_rec.1.elapsed().as_millis());
                     if last_reset.elapsed().as_millis() > 25 {
+                        crate::threads::diagnostics::rs485_send_after_timeout();
                         log::info!("just continuing despite lockout! check:{}", pck.checksum)
                         //Just continue. The packet will be written to the line.
                     } else {
+                        crate::threads::diagnostics::rs485_send_retry();
                         log::info!("last reset recent. Going into another notify send loop. check:{}", pck.checksum);
                         self.notify_send_packet(pck);
                         return;
@@ -226,15 +236,18 @@ impl LynxHub {
         self.send_motor_command_i16(motor, calculated);
     }
     pub fn send_motor_command_i16(&'static self, motor: u8, power: i16) {
+        crate::threads::diagnostics::motor_requested(self.module.module_addr, motor, power);
         let old_power = self.last_motor_powers[motor as usize].load(Ordering::SeqCst);
         if DO_MOTOR_CACHING.load(Ordering::SeqCst) {
             if old_power.abs_diff(power as i32) <= MOTOR_CACHING_THRESHOLD.load(Ordering::SeqCst) {
                 if !(power == 0 && old_power != 0) {
+                    crate::threads::diagnostics::motor_cache_skipped();
                     return; //don't need to send this it's literally the same value!
                 }
             }
         }
         self.last_motor_powers[motor as usize].store(power as i32, Ordering::SeqCst);
+        crate::threads::diagnostics::motor_queued();
         let lynx_command = LynxSetMotorPowerCommand(LynxSetMotorPowerCommandData { motor, power});
         self.send_lynx_packet(lynx_command);
         //let packet = Packet::new(lynx_command.to_command(&self.module), self.module.module_addr, 0);
@@ -255,14 +268,17 @@ impl LynxHub {
             let power = if let Some(it) = power {*it} else {
                 return None;
             };
+            crate::threads::diagnostics::motor_requested(self.module.module_addr, i as u8, power);
             let last_power = self.last_motor_powers[i].load(Ordering::SeqCst);
             if last_power.abs_diff(power as i32) <= MOTOR_CACHING_THRESHOLD.load(Ordering::SeqCst) {
                 //always actually pass on 0 values to shut motors off. this is very important.
                 if !(power == 0 && last_power != 0) && DO_MOTOR_CACHING.load(Ordering::SeqCst) {
+                    crate::threads::diagnostics::motor_cache_skipped();
                     return None; //don't need to send this it's the same value!
                 }
             }
             self.last_motor_powers[i].store(power as i32, Ordering::SeqCst);
+            crate::threads::diagnostics::motor_queued();
             Some(LynxSetMotorPowerCommand(LynxSetMotorPowerCommandData { motor: i as u8, power }))
         }).collect();
         if packets.len() == 0 {
@@ -336,6 +352,7 @@ impl LynxHub {
         self.send_lynx_packets(commands)
     }
     pub fn send_bulk_read(&'static self) {
+        crate::threads::diagnostics::bulk_requested();
         let lynx_command = LynxGetBulkDataCommand(LynxGetBulkDataCommandData {});
         self.send_lynx_packet(lynx_command);
     }
