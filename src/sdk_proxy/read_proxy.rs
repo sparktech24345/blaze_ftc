@@ -30,24 +30,43 @@ pub fn generate_read_sdk_proxy(
             let mut first_packet = None;
             let mut had_second_packet = false;
             while running.load(Ordering::SeqCst) {
-                let mut d = to_read.recv().expect(&format!("couldn't read from channel {}", id));
+                let mut d = match to_read.recv() {
+                    Ok(packet) => packet,
+                    Err(error) => {
+                        log::error!("read proxy {} input disconnected: {}", id, error);
+                        crate::stop_after_transport_failure();
+                        break;
+                    }
+                };
                 if let Command::QueryInterfaceResponse(_) = &d.payload_data && has_interface_query() {
                     log::info!("Got query interface response data! Writing directly to our code! {}", id);
-                    regular_read_sender.send(d).expect("could not send on QIR");
+                    if regular_read_sender.send(d).is_err() {
+                        log::error!("read proxy {} consumer disconnected", id);
+                        crate::stop_after_transport_failure();
+                        break;
+                    }
                     continue;
                 }
                 if first {
                     log::info!("received first packet. not overwriting. {}", id);
                     first_packet = Some(d.clone());
                     first = false;
-                    ftcsdk_read_sender.send(d).expect("could not send first packet");
+                    if ftcsdk_read_sender.send(d).is_err() {
+                        log::error!("FTC read proxy {} consumer disconnected", id);
+                        crate::stop_after_transport_failure();
+                        break;
+                    }
                     continue;
                 }
                 if !had_second_packet {
                     let val = first_packet.as_ref().expect("firstpacket null?");
                     if *val == d {
                         log::info!("haven't received a different packet yet! reading normally... {}", id);
-                        ftcsdk_read_sender.send(d).expect("could not send on ftcscksender"); //if we haven't received another packet, they are still looking for this one and we should keep sending it
+                        if ftcsdk_read_sender.send(d).is_err() {
+                            log::error!("FTC read proxy {} consumer disconnected", id);
+                            crate::stop_after_transport_failure();
+                            break;
+                        }
                         continue;
                     } else {
                         log::info!("finally received second packet in read proxy! {}", id);
@@ -76,7 +95,11 @@ pub fn generate_read_sdk_proxy(
                             d.reference_number,
                             d.payload_data
                         );
-                        regular_read_sender.send(d).expect("regular_read_sender detached");
+                        if regular_read_sender.send(d).is_err() {
+                            log::error!("read proxy {} consumer disconnected", id);
+                            crate::stop_after_transport_failure();
+                            break;
+                        }
                     }
                     Some(it) => {
                         TIMING_TRACKER.update(it.1.sent_time.elapsed());
@@ -89,7 +112,11 @@ pub fn generate_read_sdk_proxy(
                         d.message_number = it.1.old_id; //TODO: again, is this a good idea? idk what msg # does for sdk
                         d.reference_number = it.1.old_id;
                         Command::log_pack_id(d.reference_number, &it.1.old_pack, &d);
-                        ftcsdk_read_sender.send(d).expect("ftcsdk_read_sender detached");
+                        if ftcsdk_read_sender.send(d).is_err() {
+                            log::error!("FTC read proxy {} consumer disconnected", id);
+                            crate::stop_after_transport_failure();
+                            break;
+                        }
                     }
                 }
             }

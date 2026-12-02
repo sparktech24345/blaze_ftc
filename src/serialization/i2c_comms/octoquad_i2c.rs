@@ -60,7 +60,9 @@ impl OctoQuadI2C {
 		log::trace!("firing octoquad bulk read req");
 		let cmd = self.get_read_cmd();
 		let pif = self.hub.send_lynx_packet(cmd);
-		self.add_pif(pif);
+		if let Some(pif) = pif {
+			self.add_pif(pif);
+		}
 	}
 	pub fn fire_bulk_read_req_func(&self) -> Box<dyn FnMut() + 'static + Send + Sync + UnwindSafe> {
 		let quad = OctoQuadI2C {

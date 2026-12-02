@@ -95,7 +95,9 @@ pub fn generate_write_sdk_proxy(
     thread::spawn(move || {
         match panic::catch_unwind(move || {
             while running.load(Ordering::SeqCst) {
-                do_proxy(&regular_rx, &ftcsdk_rx, &current_things, &to_write, &packets_to_watch)
+                if !do_proxy(&regular_rx, &ftcsdk_rx, &current_things, &to_write, &packets_to_watch) {
+                    break;
+                }
             }
         }) {
             Ok(_) => {}
@@ -108,6 +110,7 @@ pub fn generate_write_sdk_proxy(
                 } else {
                     log::info!("Caught unknown panic type");
                 }
+                crate::stop_after_transport_failure();
             }
         };
         println!("write sdk proxy exiting");
@@ -116,21 +119,33 @@ pub fn generate_write_sdk_proxy(
     (regular_tx, ftcsdk_tx, current_things_old)
 }
 
-fn do_proxy(regular_rx: &Receiver<Packets>, ftcsdk_rx: &Receiver<Packet>, current_things: &Arc<Mutex<Vec<Instant>>>, to_write: &Sender<Packets>, packets_to_watch: &Arc<Mutex<Vec<IdTransform>>>) {
+fn do_proxy(regular_rx: &Receiver<Packets>, ftcsdk_rx: &Receiver<Packet>, current_things: &Arc<Mutex<Vec<Instant>>>, to_write: &Sender<Packets>, packets_to_watch: &Arc<Mutex<Vec<IdTransform>>>) -> bool {
     select! {
         recv(regular_rx) -> msg => {
             log::trace!("ftc write proxy: got our packet");
-            let mut packets = msg.expect("could not receive from regular rx");
+            let Ok(mut packets) = msg else {
+                log::error!("regular SDK write proxy input disconnected");
+                crate::stop_after_transport_failure();
+                return false;
+            };
             for packet in &mut packets {
                 packet.checksum = packet.checksum();
             }
             if packets.is_empty() {
-                return;
+                return true;
             }
-            to_write.send(packets).unwrap();
+            if to_write.send(packets).is_err() {
+                log::error!("hardware write queue disconnected; stopping robot");
+                crate::stop_after_transport_failure();
+                return false;
+            }
         }
         recv(ftcsdk_rx) -> msg => {
-            let mut packet = msg.expect("could not receive from ftcsdk tx");
+            let Ok(mut packet) = msg else {
+                log::error!("FTC SDK write proxy input disconnected");
+                crate::stop_after_transport_failure();
+                return false;
+            };
             log::trace!("ftc write proxy: got FTC packet, msg num:{}, ref num:{}", packet.message_number, packet.reference_number);
             let x = register_packet(&current_things);
             let transform = IdTransform {
@@ -153,9 +168,14 @@ fn do_proxy(regular_rx: &Receiver<Packets>, ftcsdk_rx: &Receiver<Packet>, curren
             //this id is being reused, so whatever was mapped to it before is stale (see Proxy::forget_transforms)
             lock.retain(|it| it.new_id != transform.new_id);
             lock.push(transform);
-            to_write.send(packet.into()).unwrap();
+            if to_write.send(packet.into()).is_err() {
+                log::error!("hardware write queue disconnected; stopping robot");
+                crate::stop_after_transport_failure();
+                return false;
+            }
         }
     };
+    true
 }
 
 fn is_legal(pack: &mut Packet) -> bool {

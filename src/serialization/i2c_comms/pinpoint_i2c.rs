@@ -80,7 +80,7 @@ impl PinpointI2C {
 
         if let Some(sched_time) = Self::get_2nd_delay() {
             self.fire_future_read(sched_time);
-        } else {
+        } else if let Some(pif) = pif {
             self.add_pif(pif);
         }
     }

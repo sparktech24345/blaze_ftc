@@ -1,9 +1,8 @@
 use std::fmt::{Debug, Formatter};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::thread::sleep;
 use std::time::{Duration, Instant};
-use crossbeam_channel::{unbounded, Receiver, Sender};
+use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
 use crate::control::hardware::LynxHub;
 use crate::control::robot::{Interceptor, Robot};
 use crate::sdk_proxy::read_proxy::generate_read_sdk_proxy;
@@ -55,6 +54,9 @@ impl Proxy {
     }
     ///returns whether the packet was actually sent
     pub fn write(&self, packet: Packet, wait: Option<&'static LynxHub>) -> bool {
+        if !self.running.load(Ordering::SeqCst) {
+            return false;
+        }
         log::trace!("data from java received! ref num:{}", packet.reference_number);
         let mut lock = self.interceptors.lock().unwrap();
         let mut packet = Some(packet);
@@ -68,30 +70,48 @@ impl Proxy {
             if let Some(wait) = wait {
                 wait.notify_send_packet(&pack);
             }
-            self.sdk_send.send(pack).unwrap();
-            true
+            if self.sdk_send.send(pack).is_err() {
+                log::error!("SDK write queue disconnected; stopping robot");
+                crate::stop_after_transport_failure();
+                false
+            } else {
+                true
+            }
         } else {false}
     }
     pub fn read(&self, len: usize) -> Vec<u8> {
+        if len == 0 || !self.running.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
         let usable = &self.sdk_receive;
         let rx = &self.sdk_buffer.1;
         let tx = &self.sdk_buffer.0;
 
         if rx.is_empty() {
             log::trace!("waiting on packet for ftc!");
-            let mut data = match usable.recv() {
-                Ok(it) => it,
-                Err(it) => {
-                    log::error!("error waiting for ftc data: {}", it);
-                    sleep(Duration::new(1, 0));
-                    panic!("error waiting for ftc data: {}", it)
+            let mut data = loop {
+                match usable.recv_timeout(Duration::from_millis(100)) {
+                    Ok(packet) => break packet,
+                    Err(RecvTimeoutError::Timeout) if self.running.load(Ordering::SeqCst) => continue,
+                    Err(RecvTimeoutError::Timeout) => return Vec::new(),
+                    Err(RecvTimeoutError::Disconnected) => {
+                        log::error!("FTC response queue disconnected");
+                        crate::stop_after_transport_failure();
+                        return Vec::new();
+                    }
                 }
             };
             data.checksum = data.checksum();
             let id = data.packet_id;
             let data: Vec<u8> = data.into();
             log::trace!("got packet for ftc in proxy! p id:{}, len:{}", id, data.len());
-            data.into_iter().for_each(|x| tx.send(x).unwrap());
+            for byte in data {
+                if tx.send(byte).is_err() {
+                    log::error!("FTC read buffer disconnected");
+                    crate::stop_after_transport_failure();
+                    return Vec::new();
+                }
+            }
         }
 
         //this is horribly hacky. The packets become misaligned here because they assume that the frame bytes
@@ -109,12 +129,26 @@ impl Proxy {
                     "READ - FTC reader status uncertain. Giving packet length since that will force reread if they were looking for frame bytes I think."
                 );
                 for i in 0..2 {
-                    let i = rx.recv().unwrap();
+                    let i = match rx.recv() {
+                        Ok(byte) => byte,
+                        Err(error) => {
+                            log::error!("FTC read buffer disconnected: {}", error);
+                            crate::stop_after_transport_failure();
+                            return Vec::new();
+                        }
+                    };
                     log::info!("dropping byte: {}", i);
                 }
             } else {
                 for i in 0..4 {
-                    let i = rx.recv().unwrap();
+                    let i = match rx.recv() {
+                        Ok(byte) => byte,
+                        Err(error) => {
+                            log::error!("FTC read buffer disconnected: {}", error);
+                            crate::stop_after_transport_failure();
+                            return Vec::new();
+                        }
+                    };
                     log::info!("dropping byte: {}", i);
                 }
             }
@@ -123,7 +157,14 @@ impl Proxy {
 
         let mut temp: Vec<u8> = vec![];
         while temp.len() < len && !rx.is_empty() {
-            temp.push(rx.recv().unwrap())
+            match rx.recv() {
+                Ok(byte) => temp.push(byte),
+                Err(error) => {
+                    log::error!("FTC read buffer disconnected: {}", error);
+                    crate::stop_after_transport_failure();
+                    break;
+                }
+            }
         }
 
         temp

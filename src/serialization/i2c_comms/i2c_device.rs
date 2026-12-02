@@ -116,7 +116,9 @@ pub trait I2CDevice<T, R> : Send + Sync + UnwindSafe + RefUnwindSafe where R: In
         log::trace!("firing i2c read req");
         let (hub, bus, _) = self.get_location();
         let cmd = LynxCommand::LynxI2CReadStatusQueryCommand(LynxI2CReadStatusQueryCommandData {i2c_bus: bus});
-        self.add_pif(hub.send_lynx_packet(cmd));
+        if let Some(pif) = hub.send_lynx_packet(cmd) {
+            self.add_pif(pif);
+        }
     }
 }
 pub trait I2CDeviceHandler<Device, T, R>: Send + Sync + UnwindSafe + RefUnwindSafe where Device: I2CDevice<T, R>, R: Into<u8>, T: From<(u8, Vec<u8>)> {
@@ -169,4 +171,3 @@ impl ToLeBytes for f32 {
         self.to_le_bytes().to_vec()
     }
 }
-
