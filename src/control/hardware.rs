@@ -51,12 +51,26 @@ fn should_skip_motor_power(
         && !(power == 0 && old_power != 0)
 }
 
+///servo ports on a control/expansion hub
+pub const SERVO_PORTS: usize = 6;
+///pulse width range used for servo writes from java (0.0 -> MIN, 1.0 -> MAX). 500-2500us gives the full
+///range of the team's 360 degree servos; the SDK default is 600-2400us
+const SERVO_PULSE_MIN_US: f32 = 500.0;
+const SERVO_PULSE_MAX_US: f32 = 2500.0;
+
+///maps a servo position (clamped to 0.0..=1.0) to a pulse width in microseconds
+fn servo_pulse_width(position: f64) -> u16 {
+    ((position as f32).clamp(0.0, 1.0) * (SERVO_PULSE_MAX_US - SERVO_PULSE_MIN_US) + SERVO_PULSE_MIN_US) as u16
+}
+
 type Data = LynxGetBulkDataResponseData;
 #[derive(Debug)]
 pub struct LynxHub {
     pub module: Module,
     last_motor_powers: [AtomicI32; 4],
     last_motor_power_sent_ns: [AtomicU64; 4],
+    ///whether we already sent the pwm enable for each servo port since the last opmode start/stop
+    servo_enabled: [AtomicBool; SERVO_PORTS],
     ///true = forward
     motor_directions: [AtomicBool; 4],
     motor_zero_power_behaviors: [AtomicU8; 4],
@@ -96,6 +110,7 @@ impl LynxHub {
             module,
             last_motor_powers: [const { AtomicI32::new(UNKNOWN_MOTOR_POWER) }; 4],
             last_motor_power_sent_ns: [const { AtomicU64::new(0) }; 4],
+            servo_enabled: [const { AtomicBool::new(false) }; SERVO_PORTS],
             motor_directions: [AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true)],
             sender: out,
             sdk_proxy,
@@ -149,7 +164,6 @@ impl LynxHub {
                     panic!("could not send rs485 unblocker: disconnected");
                 }
             };
-            crate::threads::diagnostics::rs485_packet_received(pack, token_already_full);
             log::trace!("RS485 received packet; token_already_full={}", token_already_full);
             self.last_packet_rec.swap((pack.clone(), Instant::now()));
         }
@@ -160,7 +174,6 @@ impl LynxHub {
             let wait_started = Instant::now();
             loop {
                 let wait_result = w.1.recv_timeout(Duration::from_millis(25));
-                crate::threads::diagnostics::rs485_send_wait(pck, wait_result.is_err());
                 match wait_result {
                     Ok(_) => break,
                     Err(it) => {
@@ -171,12 +184,10 @@ impl LynxHub {
                         if last_reset.elapsed().as_millis() > 25
                             || wait_started.elapsed() >= Duration::from_millis(50)
                         {
-                            crate::threads::diagnostics::rs485_send_after_timeout();
                             log::info!("just continuing despite lockout! check:{}", pck.checksum);
                             //Just continue. The packet will be written to the line.
                             break;
                         } else {
-                            crate::threads::diagnostics::rs485_send_retry();
                             log::info!("last reset recent. retrying RS485 send wait. check:{}", pck.checksum);
                         }
                     }
@@ -284,7 +295,6 @@ impl LynxHub {
             log::error!("cannot set power of motor {}: hubs only have {} motor ports", motor, self.last_motor_powers.len());
             return None;
         }
-        crate::threads::diagnostics::motor_requested(self.module.module_addr, motor, power);
         let motor_index = motor as usize;
         let old_power = self.last_motor_powers[motor_index].load(Ordering::SeqCst);
         let now_ns = motor_power_clock_ns();
@@ -298,10 +308,8 @@ impl LynxHub {
             MOTOR_CACHING_THRESHOLD.load(Ordering::SeqCst),
             refresh_due,
         ) {
-            crate::threads::diagnostics::motor_cache_skipped();
             return Some(());
         }
-        crate::threads::diagnostics::motor_queued();
         let lynx_command = LynxSetMotorPowerCommand(LynxSetMotorPowerCommandData { motor, power});
         if self.send_lynx_packet(lynx_command).is_some() {
             self.last_motor_powers[motor_index].store(power as i32, Ordering::SeqCst);
@@ -331,7 +339,6 @@ impl LynxHub {
             let power = if let Some(it) = power {*it} else {
                 return None;
             };
-            crate::threads::diagnostics::motor_requested(self.module.module_addr, i as u8, power);
             let last_power = self.last_motor_powers[i].load(Ordering::SeqCst);
             let now_ns = motor_power_clock_ns();
             let last_sent_ns = self.last_motor_power_sent_ns[i].load(Ordering::SeqCst);
@@ -344,10 +351,8 @@ impl LynxHub {
                 MOTOR_CACHING_THRESHOLD.load(Ordering::SeqCst),
                 refresh_due,
             ) {
-                crate::threads::diagnostics::motor_cache_skipped();
                 return None;
             }
-            crate::threads::diagnostics::motor_queued();
             sent_motor_powers.push((i, power));
             Some(LynxSetMotorPowerCommand(LynxSetMotorPowerCommandData { motor: i as u8, power }))
         }).collect();
@@ -388,61 +393,57 @@ impl LynxHub {
             sent_at.store(0, Ordering::SeqCst);
         }
     }
-    pub fn send_servo_commands(&'static self, positions: [f64; 6]) -> Option<()> {
-        let positions = positions.map(|position| {
-            if position.is_finite() {
-                Some((position.clamp(0.0, 1.0) * i16::MAX as f64) as i16)
-            } else {
-                None
+    ///the SDK disables servo pwm when an opmode stops, so the enable has to be sent again afterwards
+    pub fn invalidate_servo_state(&self) {
+        for enabled in &self.servo_enabled {
+            enabled.store(false, Ordering::SeqCst);
+        }
+    }
+    ///positions are 0.0..=1.0, NaN leaves that servo alone
+    pub fn send_servo_commands(&'static self, positions: [f64; SERVO_PORTS]) -> Option<()> {
+        let mut commands = Vec::with_capacity(SERVO_PORTS * 2);
+        let mut newly_enabled = Vec::new();
+        for (servo, position) in positions.iter().enumerate() {
+            if !position.is_finite() {
+                continue;
             }
-        });
-        self.send_servo_commands_i16(&positions)
-    }
-    ///here be dragons! This is an entirely untested method, so... idk just don't expect this to work at all.
-    pub fn send_servo_command(&'static self, servo: u8, position: f32) {
-        if !position.is_finite() {
-            log::error!("cannot set servo {} to non-finite position {}", servo, position);
-            return;
-        }
-        let pulse_width = (position.clamp(0.0, 1.0) * 2000.0 + 500.0) as u16;
-        if self.send_lynx_packet(LynxSetServoPulseWidthCommand(
-            LynxSetServoPulseWidthCommandData { servo, pulse_width },
-        )).is_none() {
-            return;
-        }
-        let _ = self.send_lynx_packet(LynxSetServoEnableCommand(
-            LynxSetServoEnableCommandData { servo, enabled: true },
-        ));
-    }
-    pub fn send_servo_commands_i16(&'static self, positions: &[Option<i16>]) -> Option<()> {
-        let commands = positions.iter().enumerate().filter_map(|(servo, position)| {
-            let position = position.map(|position| {
-                (position as f32 / i16::MAX as f32).clamp(0.0, 1.0)
-            })?;
-            let pulse_width = position * 2000.0 + 500.0;
-            let pulse_width = 65535_f32.min(pulse_width).max(1_f32) as u16;
             let servo = servo as u8;
-            Some([
-                LynxSetServoPulseWidthCommand(LynxSetServoPulseWidthCommandData {
-                    servo,
-                    pulse_width,
-                }),
-                LynxSetServoEnableCommand(LynxSetServoEnableCommandData {
-                    servo,
-                    enabled: true,
-                }),
-            ])
-        }).flatten().collect();
+            //same order as the SDK: position first, then enable, so the servo never jumps to an old position
+            commands.push(LynxSetServoPulseWidthCommand(LynxSetServoPulseWidthCommandData {
+                servo,
+                pulse_width: servo_pulse_width(*position),
+            }));
+            if !self.servo_enabled[servo as usize].load(Ordering::SeqCst) {
+                commands.push(LynxSetServoEnableCommand(LynxSetServoEnableCommandData { servo, enabled: true }));
+                newly_enabled.push(servo as usize);
+            }
+        }
+        if commands.is_empty() {
+            return Some(());
+        }
         if self.is_over_rs.is_some() {
+            //send_packets refuses batches over RS485
             for command in commands {
                 self.send_lynx_packet(command)?;
             }
-            return Some(());
+        } else {
+            self.send_lynx_packets(commands)?;
         }
-        self.send_lynx_packets(commands)
+        for servo in newly_enabled {
+            self.servo_enabled[servo].store(true, Ordering::SeqCst);
+        }
+        Some(())
+    }
+    pub fn send_servo_command(&'static self, servo: u8, position: f32) {
+        if servo as usize >= SERVO_PORTS || !position.is_finite() {
+            log::error!("cannot set servo {} to position {}", servo, position);
+            return;
+        }
+        let mut positions = [f64::NAN; SERVO_PORTS];
+        positions[servo as usize] = position as f64;
+        let _ = self.send_servo_commands(positions);
     }
     pub fn send_bulk_read(&'static self) {
-        crate::threads::diagnostics::bulk_requested();
         let lynx_command = LynxGetBulkDataCommand(LynxGetBulkDataCommandData {});
         if self.send_lynx_packet(lynx_command).is_none() {
             return;
@@ -529,6 +530,16 @@ impl LynxHub {
 #[cfg(test)]
 mod motor_cache_tests {
     use super::*;
+
+    #[test]
+    fn servo_positions_map_to_the_full_pulse_range() {
+        assert_eq!(servo_pulse_width(0.0), 500);
+        assert_eq!(servo_pulse_width(0.5), 1500);
+        assert_eq!(servo_pulse_width(1.0), 2500);
+        //out of range positions are clamped instead of wrapping into a nonsense pulse
+        assert_eq!(servo_pulse_width(-3.0), 500);
+        assert_eq!(servo_pulse_width(7.0), 2500);
+    }
 
     #[test]
     fn unchanged_motor_power_is_refreshed_after_interval() {

@@ -16,7 +16,6 @@ use std::task::ready;
 use std::thread;
 use std::time::Duration;
 use spin_sleep::sleep;
-use crate::threads::diagnostics;
 
 pub fn start_usb_write_thread() -> Sender<Packets> {
     let (tx, rx) = unbounded();
@@ -35,6 +34,7 @@ pub fn start_usb_write_thread() -> Sender<Packets> {
             };
             let class_loader = get_class_loader(env, object);
             let blazeftc_class = load_class(env, &class_loader, "dev.anygeneric.blazeftc.BlazeFTC");
+            let mut failures = UsbFailures::default();
             while RUNNING.load(Ordering::SeqCst) {
                 let packets = match rx.recv_timeout(Duration::from_millis(100)) {
                     Ok(packets) => packets,
@@ -45,10 +45,20 @@ pub fn start_usb_write_thread() -> Sender<Packets> {
                         break;
                     }
                 };
-                if let Err(error) = do_write_thread(env, &blazeftc_class, packets) {
-                    log::error!("USB write failed: {}", error);
-                    crate::stop_after_transport_failure();
-                    break;
+                match do_write_thread(env, &blazeftc_class, packets) {
+                    Ok(()) => failures.succeeded(),
+                    Err(error) => {
+                        //this batch is lost. the usb link only carries the expansion hub, so forget what we think
+                        //its outputs are: the next writes then resend motor powers and servo enables
+                        if let Some(hub) = crate::HUB_1.get() {
+                            hub.invalidate_motor_cache();
+                            hub.invalidate_servo_state();
+                        }
+                        if !failures.failed(env, "write", &error) {
+                            crate::stop_after_transport_failure();
+                            break;
+                        }
+                    }
                 }
             }
             Ok(())
@@ -63,24 +73,51 @@ pub fn start_usb_write_thread() -> Sender<Packets> {
     });
     tx
 }
+///a usb read/write can fail for a moment (esd, a loose cable). retry for a while before declaring the hub lost
+const MAX_CONSECUTIVE_USB_FAILURES: u32 = 50;
+const USB_RETRY_DELAY: Duration = Duration::from_millis(20);
+#[derive(Default)]
+struct UsbFailures {
+    consecutive: u32,
+}
+impl UsbFailures {
+    fn succeeded(&mut self) {
+        if self.consecutive > 0 {
+            log::info!("USB link recovered after {} failed attempts", self.consecutive);
+        }
+        self.consecutive = 0;
+    }
+    ///clears the pending java exception (any later jni call on this thread would fail otherwise) and waits.
+    ///returns false once the failures have gone on long enough that the link is considered dead
+    fn failed(&mut self, env: &mut Env, what: &str, error: &jni::errors::Error) -> bool {
+        if env.exception_check() {
+            env.exception_describe();
+            env.exception_clear();
+        }
+        self.consecutive += 1;
+        log::error!("USB {} failed ({}/{}): {}", what, self.consecutive, MAX_CONSECUTIVE_USB_FAILURES, error);
+        if self.consecutive >= MAX_CONSECUTIVE_USB_FAILURES {
+            log::error!("USB {} kept failing, giving up on the expansion hub", what);
+            return false;
+        }
+        thread::sleep(USB_RETRY_DELAY);
+        true
+    }
+}
 fn do_write_thread(env: &mut Env, class: &JClass, packets: Packets) -> Result<(), jni::errors::Error> {
-    let write_summary = diagnostics::summarize_packet_write(&packets);
     let bytes = Packet::conv_byte_vec(packets);
     log::trace!("usb writing packets as {} bytes", bytes.len());
-    diagnostics::usb_write_started(bytes.len());
     let arr = env.byte_array_from_slice(&bytes)?;
     //    public static void writeToUsb(byte[] b, int bytes)
-    env.call_static_method(class,
+    let result = env.call_static_method(class,
                                         jni_str!("writeToUsb"),
                                         jni_sig!("([B)V"),
-                                        &[JValue::Object(&arr)])
-        ?;
-    diagnostics::usb_write_finished(write_summary);
+                                        &[JValue::Object(&arr)]);
+    //this thread never pops its jni frame, so the array must be freed even when the call failed
     env.delete_local_ref(arr);
-    Ok(())
+    result.map(|_| ())
 }
 pub fn start_usb_read_thread() -> Receiver<Packet> {
-    diagnostics::start();
     let (tx, rx) = unbounded();
     thread::spawn(move || {
         let Some(vm) = JAVA_VM.get() else {
@@ -102,12 +139,13 @@ pub fn start_usb_read_thread() -> Receiver<Packet> {
             let mut bytes = [0u8; LEN];
             let bytes_buffer = env.new_byte_array(LEN)?;
             let mut assume_locked = false;
+            let mut failures = UsbFailures::default();
             log::info!("usb read thread entering loop...");
             while RUNNING.load(Ordering::SeqCst) {
                 match do_read_thread(env, &blazeftc_class, &mut bytes, &bytes_buffer, &mut assume_locked) {
                     Ok(None) => {log::info!("usb read thread derailed!!!"); assume_locked = false;}
                     Ok(Some(it)) => {
-                        diagnostics::usb_packet_received(&it);
+                        failures.succeeded();
                         if tx.send(it).is_err() {
                             log::error!("USB read queue disconnected");
                             crate::stop_after_transport_failure();
@@ -115,9 +153,12 @@ pub fn start_usb_read_thread() -> Receiver<Packet> {
                         }
                     }
                     Err(error) => {
-                        log::error!("USB read failed: {}", error);
-                        crate::stop_after_transport_failure();
-                        break;
+                        //we may have stopped mid-packet, so find the next frame start again
+                        assume_locked = false;
+                        if !failures.failed(env, "read", &error) {
+                            crate::stop_after_transport_failure();
+                            break;
+                        }
                     }
                 }
             }
@@ -171,17 +212,12 @@ fn do_read_thread(env: &mut Env, blazeftc: &JClass, vec: &mut [u8], bytes: &JByt
     Ok(pack)
 }
 fn do_read(env: &mut Env, blaze: &JClass, vec: &mut [u8], bytes: &JByteArray, pos: usize, len: usize) -> Result<(), jni::errors::Error> {
-    diagnostics::usb_read_started(pos, len);
     env.call_static_method(blaze,
                            jni_str!("readFromUsbExact"),
                            jni_sig!("([BII)V"),
                            &[JValue::Object(bytes), JValue::Int(pos as jint), JValue::Int(len as jint)])?;
-    let mut jb = vec![0 as jbyte; len];
-    bytes.get_region(env, pos as jsize, &mut jb)?;
-    for i in 0..len {
-        vec[pos + i] = jb[i] as u8
-    }
-    diagnostics::usb_read_finished();
+    //copy straight into our buffer: this runs several times per packet, so no temporary allocation
+    bytes.get_region(env, pos as jsize, bytemuck::cast_slice_mut::<u8, jbyte>(&mut vec[pos..pos + len]))?;
     log::trace!("just read from usb bytes: {:?}", &vec[pos..pos + len]);
     Ok(())
 }

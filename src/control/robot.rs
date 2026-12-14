@@ -45,6 +45,10 @@ impl Robot {
     pub(crate) fn is_running() -> &'static AtomicBool {
         IS_RUNNING.get_or_init(|| AtomicBool::new(true))
     }
+    ///true once a stop was requested, even if the event loop hasn't processed it yet
+    fn stop_requested() -> bool {
+        !Self::kill_channel().1.is_empty() || !Self::is_running().load(Ordering::SeqCst)
+    }
     pub fn new(hub_0: &'static LynxHub, hub_1: Option<&'static LynxHub>,
                gamepad_receiver: &'static Receiver<(Vec<u8>, Vec<u8>)>, telemetry: &'static Telemetry,
                initializer: fn(&mut Robot) -> ())-> Robot {
@@ -124,7 +128,7 @@ impl Robot {
                 }
             })) {
                 log::error!("robot event loop panicked: {:?}", payload);
-                crate::stop_after_transport_failure();
+                crate::stop_opmode("robot event loop panicked");
                 if catch_unwind(AssertUnwindSafe(|| robot.on_kill_signal())).is_err() {
                     log::error!("robot cleanup also panicked after event-loop failure");
                 }
@@ -172,7 +176,7 @@ impl Robot {
                     }
                     Err(error) => {
                         log::error!("robot target channel disconnected: {}", error);
-                        crate::stop_after_transport_failure();
+                        crate::stop_opmode("robot target channel disconnected");
                     }
                 }
             }
@@ -187,14 +191,14 @@ impl Robot {
                         for x in 0..self.gp_handlers.len() {
                             Self::catch_user_function(|| self.gp_handlers[x].lock().expect("failed to lock gp0 handler").update(&self, &gp0, &gp1),
                                 || format!("gp handler {}", x), &self.telemetry);
-                            if !crate::RUNNING.load(Ordering::SeqCst) {
+                            if Self::stop_requested() {
                                 break;
                             }
                         }
                     }
                     Err(error) => {
                         log::error!("gamepad channel disconnected: {}", error);
-                        crate::stop_after_transport_failure();
+                        crate::stop_opmode("gamepad channel disconnected");
                     }
                 }
             }
@@ -229,14 +233,14 @@ impl Robot {
                         for handler in &self.property_handlers {
                             Self::catch_user_function(|| handler.lock().expect("failed to lock property handler").update(&self, &key, &value),
                                 || "property handler".to_string(), &self.telemetry);
-                            if !crate::RUNNING.load(Ordering::SeqCst) {
+                            if Self::stop_requested() {
                                 break;
                             }
                         }
                     }
                     Err(error) => {
                         log::error!("property channel disconnected: {}", error);
-                        crate::stop_after_transport_failure();
+                        crate::stop_opmode("property channel disconnected");
                     }
                 }
             }
@@ -285,11 +289,10 @@ impl Robot {
                         Some(data)
                     }
                     Some(it) => {
-                        crate::threads::diagnostics::bulk_handler_dispatched();
                         for x in 0..self.hub_0_handlers.len() {
                             Self::catch_user_function(|| self.hub_0_handlers[x].lock().expect("failed to lock hub0 handler").update(&self, &it),
                                                       || format!("hub 0 handler {}", x), &self.telemetry);
-                            if !crate::RUNNING.load(Ordering::SeqCst) {
+                            if Self::stop_requested() {
                                 break;
                             }
                         }
@@ -314,11 +317,10 @@ impl Robot {
                         Some(data.unwrap())
                     }
                     Some(it) => {
-                        crate::threads::diagnostics::bulk_handler_dispatched();
                         for x in 0..self.hub_1_handlers.len() {
                             Self::catch_user_function(|| self.hub_1_handlers[x].lock().expect("failed to lock hub1 handler").update(&self, &it),
                                                       || format!("hub 1 handler {}", x), &self.telemetry);
-                            if !crate::RUNNING.load(Ordering::SeqCst) {
+                            if Self::stop_requested() {
                                 break;
                             }
                         }
@@ -373,7 +375,7 @@ impl Robot {
     pub fn send_state_update<T>(&self, s: T) where T: ThreadSafe {
         if self.state_updater.as_ref().is_none_or(|sender| sender.send(Box::new(s)).is_err()) {
             log::error!("state update receiver disconnected; stopping OpMode");
-            crate::stop_after_transport_failure();
+            crate::stop_opmode("state update receiver disconnected");
         }
     }
     pub(crate) fn catch_user_function<F, R>(func: F, error_func: R, telemetry: &Telemetry) where F: FnOnce() -> () + UnwindSafe, R: FnOnce() -> String {
@@ -391,7 +393,7 @@ impl Robot {
                     log::error!("Caught unknown panic type");
                 }
                 telemetry.add_string("ERROR DURING FUNCTION (check logcat)", &err);
-                crate::stop_after_transport_failure();
+                crate::stop_opmode("a handler panicked");
             }
         }
     }
@@ -480,7 +482,7 @@ impl MainThread {
         self.maybe_panic();
         if self.target_sender.send(target.clone_box()).is_err() {
             log::error!("robot target receiver disconnected; stopping OpMode");
-            crate::stop_after_transport_failure();
+            crate::stop_opmode("robot target receiver disconnected");
             return;
         }
         log::trace!("mainthread storing typeid: {:?}", target.type_id());

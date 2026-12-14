@@ -9,7 +9,7 @@ use jni::errors::{Error};
 use jni::objects::{JClass, JClassLoader, JObject, JString, JValue};
 use jni::refs::Global;
 use jni::strings::JNIStr;
-use crate::{catch, ElapsedTimer, MovingAverage, BLAZEFTC_CLASS, JAVA_VM};
+use crate::{catch_opmode, ElapsedTimer, MovingAverage, BLAZEFTC_CLASS, JAVA_VM};
 
 //note: "timer" is mostly pointless debug code sorry
 #[derive(Clone)]
@@ -33,7 +33,7 @@ impl Telemetry {
         let (tx, rx) = unbounded();
         thread::spawn(move || {
             let vm = JAVA_VM.get().unwrap();
-            catch(move || {
+            catch_opmode(move || {
                 vm.attach_current_thread(move |env: &mut Env| -> Result<(), Error> {
                     log::info!("started telemetry!");
                     //let class = env.find_class("dev/anygeneric/blazeftc/BlazeFTC")?;
@@ -122,7 +122,7 @@ impl Telemetry {
                 timer.push(cache);
                 timer.reset_last_sent();
                 if running {
-                    //a failed telemetry update is not worth a panic: catch() would stop every hardware thread with it
+                    //a failed telemetry update is not worth a panic: catch_opmode() would stop the opmode
                     if let Err(it) = Self::send_all_telemetry(cache, env, obj) {
                         log::error!("could not send telemetry: {}", it);
                         //a pending java exception would make every later jni call on this thread fail

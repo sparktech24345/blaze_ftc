@@ -1,7 +1,7 @@
 use crate::control::robot::{BulkReadHandler, Robot};
 use crate::serialization::i2c_comms::i2c_device::I2CDeviceHandler;
 use crate::serialization::i2c_comms::pinpoint_i2c::{PinpointI2C, PinpointRegister, PinpointSnapshot};
-use crate::{catch, get_servo_hubs_init_data, BLAZEFTC_CLASS, JAVA_VM, HUB_1};
+use crate::{catch_opmode, get_servo_hubs_init_data, BLAZEFTC_CLASS, JAVA_VM, HUB_1};
 use crossbeam_channel::{select, unbounded, Receiver, Sender, TryRecvError};
 use jni::errors::Error;
 use jni::objects::{JByteArray, JClass, JObject, JString};
@@ -190,7 +190,7 @@ impl BulkReadHandler for JNICrossBulkReadHandler {
             self.hub.send_bulk_read();
         }
         match self.bulk_data_tx.send((*data).clone()) {
-            Ok(()) => crate::threads::diagnostics::bulk_callback_enqueued(),
+            Ok(()) => {}
             Err(it) => {
                 log::info!("snapshot tx null!!! ignoring... {}", it);
                 //self.sending = false;
@@ -270,7 +270,7 @@ fn handle_keep_sending(resend_rx: &Receiver<bool>, sending: &mut bool) {
 }
 fn spawn_java_thread<T>(name: String, resend_tx: Sender<bool>, data_rx: Receiver<T>, kill_rx: Receiver<()>, is_bulk_callback: bool) where T: Into<Vec<u8>> + Send + Debug + 'static {
     let _ = thread::spawn(move || {
-        catch(move || {
+        catch_opmode(move || {
             log::info!("spawning java talk thread... br");
             let vm = JAVA_VM.get().unwrap();
             log::info!("java br thread result: {:?}", vm.attach_current_thread(move |env: &mut Env| -> Result<(), Error> {
@@ -312,7 +312,7 @@ fn java_thread<T>(env: &mut Env, name: String, resend_tx: Sender<bool>, data_rx:
                         Ok(it) => it,
                         Err(_) => {
                             //the handler feeding us is gone (the robot shut down). this is a normal way to stop,
-                            //panicking here would go through catch() and take the hardware threads down with it
+                            //panicking here would go through catch_opmode() and stop the opmode
                             log::info!("java thread data channel closed, stopping");
                             break;
                         }
@@ -334,7 +334,6 @@ fn java_thread<T>(env: &mut Env, name: String, resend_tx: Sender<bool>, data_rx:
                         .expect("call to sendBytes fail - pinpoint jni")
                         .l().expect("could not get obj from sendBytes - pinpoint jni");
                     if is_bulk_callback {
-                        crate::threads::diagnostics::bulk_callback_completed();
                     }
                     let output = JByteArray::cast_local(env, output)
                         .expect("could not get bytes - pinpoint jni");

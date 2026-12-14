@@ -7,7 +7,7 @@ edition = "2024"
 jni = "0.22.4"
 crossbeam-channel = "0.5.15"
 serial2 = "0.2.33"
-log = "0.4.29"
+log = { version = "0.4.29", features = ["release_max_level_info"] } #trace/debug logs are compiled out of release builds (hot path)
 android_logger = "0.15.1"
 nix = { version = "0.31.3", features = ["fs"] }
 termios = "0.3.3"

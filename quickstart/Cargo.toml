@@ -1,0 +1,28 @@
+#builds libblaze_ftc_quickstart.so, the native library BlazeFTC's java side loads first.
+#based on https://github.com/owenpmckenna/BlazeFtcQuickstart (dbd764e), but built against this repo's blaze_ftc
+#so the .so on the robot can always be rebuilt from committed code. build it with ./build.sh
+[package]
+name = "BlazeFTCQuickstart"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+blaze_ftc = { path = ".." }
+log = "0.4.29"
+
+[lib]
+name = "blaze_ftc_quickstart"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+#blaze catches panics everywhere (catch_unwind) to stop the opmode instead of crashing the app. abort would break that
+panic = "unwind"
+#keep function names so panic backtraces in logcat are readable, but drop the (huge) debug info
+strip = "debuginfo"
+debug = false
+#the robot must never panic on arithmetic overflow; release wraps like the sdk's java code does
+overflow-checks = false

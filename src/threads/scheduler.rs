@@ -1,4 +1,4 @@
-use crate::catch;
+use crate::catch_opmode;
 use crate::control::hardware::LynxHub;
 use crate::serialization::packet::Packet;
 use crossbeam_channel::{unbounded, Receiver, Sender};
@@ -39,7 +39,7 @@ impl Scheduler {
     fn spawn_new_scheduler(&mut self, id: usize) {
         let packet_rx = self.packet_rx.clone();
         thread::spawn(move || {
-            catch(move || {
+            catch_opmode(move || {
                 Self::run_scheduler(packet_rx, id);
             }, &format!("scheduler thread {}", id));
         });

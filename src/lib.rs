@@ -37,12 +37,23 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use crate::telemetry::telemetry::{set_allowed_to_send_dangerous_packets, Telemetry};
 
+///true while the hardware threads (serial/usb readers and writers, sdk proxies) are alive. they are started once
+///per app launch and exit when this goes false, so it can't be turned back on without restarting the app
 static RUNNING: AtomicBool = AtomicBool::new(false);
+///only for failures that kill a hardware thread or channel (the link to a hub is gone). for anything that only
+///affects the current opmode use stop_opmode, otherwise one bad packet disables blaze until the app restarts
 pub(crate) fn stop_after_transport_failure() {
     if RUNNING.swap(false, Ordering::SeqCst) {
-        if crate::control::robot::Robot::kill_channel().0.send(()).is_err() {
-            log::error!("could not notify robot loop after hardware transport failure");
-        }
+        log::error!("hardware link lost: blaze is disabled until the robot controller app restarts");
+        stop_opmode("hardware transport failure");
+    }
+}
+///stops the running opmode (if any). the hardware threads keep running, so the next opmode starts normally.
+///a stop sent while no opmode runs is dropped by Robot::new, so this is always safe to call
+pub(crate) fn stop_opmode(reason: &str) {
+    log::error!("stopping opmode: {}", reason);
+    if crate::control::robot::Robot::kill_channel().0.send(()).is_err() {
+        log::error!("could not send opmode stop signal");
     }
 }
 
@@ -145,7 +156,6 @@ fn call_close_object(env: &mut Env) {
 //dev.anygeneric.blazeftc
 pub static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
 fn setup_port(port: impl AsRef<Path>) -> (Sender<Packets>, Receiver<Packet>, Proxy) {
-    crate::threads::diagnostics::start();
     let mut port = SerialPort::open(port, |mut settings: Settings| {
         settings.set_raw();
         settings.set_stop_bits(StopBits::One);
@@ -171,7 +181,6 @@ fn setup_port(port: impl AsRef<Path>) -> (Sender<Packets>, Receiver<Packet>, Pro
     Proxy::new(write_tx, read_rx, &RUNNING, 0)
 }
 fn setup_usb_port() -> (Sender<Packets>, Receiver<Packet>, Proxy) {
-    crate::threads::diagnostics::start();
     let write_tx = start_usb_write_thread();
     let read_rx = start_usb_read_thread();
     Proxy::new(write_tx, read_rx, &RUNNING, 1)
@@ -247,6 +256,14 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_initialize(
                     log::info!("uninitialized! grabbing hardware...");
                 }
                 Some(_) => {
+                    if !RUNNING.load(Ordering::SeqCst) {
+                        //the hardware threads are gone and can't be restarted. fail loudly instead of running an
+                        //opmode where every read and write silently does nothing
+                        log::error!("blaze was initialized but its hardware link has died");
+                        env.throw_new(jni_str!("java/lang/IllegalStateException"),
+                            jni_str!("BlazeFTC lost its connection to the hubs earlier. Restart the Robot Controller app (see logcat tag MyRust)."))?;
+                        return Ok(());
+                    }
                     if isOnUsb && let Some(config) = EX_HUB_MODULE_INIT_DATA.get() && HUB_1.get().is_none() {
                         initializeUsbExhub(config);
                     } else {
@@ -288,7 +305,7 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_run(
     env.with_env(|_| -> Result<_, jni::errors::Error> { catch_or(|| {
         set_allowed_to_send_dangerous_packets(true);
         //the previous opmode (or the SDK resetting hardware after it) may have changed motor powers behind our back
-        [&HUB_0, &HUB_1].into_iter().filter_map(|hub| hub.get()).for_each(|hub| hub.invalidate_motor_cache());
+        [&HUB_0, &HUB_1].into_iter().filter_map(|hub| hub.get()).for_each(|hub| { hub.invalidate_motor_cache(); hub.invalidate_servo_state(); });
         let hub_0 = HUB_0.get().expect("no packet receiver");
         let hub_1 = HUB_1.get();//may not exist, don't expect it
         let gp_channels = GAMEPAD_CHANNELS.get().expect("failed to unwrap gamepad channels");
@@ -401,10 +418,22 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_informOfServoHub(
     }).resolve::<ThrowRuntimeExAndDefault>();
 }
 
+///for the bodies of hardware threads: if one panics the thread is gone, so the hardware link is too
 pub(crate) fn catch<F>(func: F, name: &str) where F: FnOnce() + UnwindSafe {
-    let result = catch_unwind(func);
-    match result {
-        Ok(()) => {}
+    if catch_and_log(func, name) {
+        stop_after_transport_failure();
+    }
+}
+///for threads that only serve the current opmode (java callbacks, telemetry, packet scheduling)
+pub(crate) fn catch_opmode<F>(func: F, name: &str) where F: FnOnce() + UnwindSafe {
+    if catch_and_log(func, name) {
+        stop_opmode(name);
+    }
+}
+///returns true if func panicked
+fn catch_and_log<F>(func: F, name: &str) -> bool where F: FnOnce() + UnwindSafe {
+    match catch_unwind(func) {
+        Ok(()) => false,
         Err(it) => {
             log::error!("error while {}!", name);
             if let Some(s) = it.downcast_ref::<&str>() {
@@ -416,7 +445,7 @@ pub(crate) fn catch<F>(func: F, name: &str) where F: FnOnce() + UnwindSafe {
             }
 
             log::error!("Backtrace:\n{:?}", Backtrace::force_capture());
-            stop_after_transport_failure();
+            true
         }
     }
 }
@@ -437,7 +466,7 @@ where
                 log::error!("Caught unknown panic type");
             }
             log::error!("Backtrace:\n{:?}", Backtrace::force_capture());
-            stop_after_transport_failure();
+            stop_opmode(name);
             fallback()
         }
     }
@@ -500,7 +529,7 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_gamepad(
         };
         if channel.0.send((bytes0, bytes1)).is_err() {
             log::error!("gamepad channel disconnected");
-            stop_after_transport_failure();
+            stop_opmode("gamepad channel disconnected");
         }
         Ok(())
     }).resolve::<ThrowRuntimeExAndDefault>();
@@ -555,7 +584,7 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_sendProperty(
             put_prop(key.clone(), value.clone());
             if get_property_channels().0.send((key, value)).is_err() {
                 log::error!("property handler channel disconnected");
-                stop_after_transport_failure();
+                stop_opmode("property channel disconnected");
             }
             Ok(())
         }, "send property", || Ok(()))
@@ -721,7 +750,7 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_close(mut env: EnvU
         catch_or(|| {
             log::info!("trying to stop...");
             set_allowed_to_send_dangerous_packets(false);
-            [&HUB_0, &HUB_1].into_iter().filter_map(|hub| hub.get()).for_each(|hub| hub.invalidate_motor_cache());
+            [&HUB_0, &HUB_1].into_iter().filter_map(|hub| hub.get()).for_each(|hub| { hub.invalidate_motor_cache(); hub.invalidate_servo_state(); });
             if Robot::kill_channel().0.send(()).is_err() {
                 log::error!("could not send OpMode stop signal");
                 Robot::is_running().store(false, Ordering::SeqCst);
