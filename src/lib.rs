@@ -48,6 +48,15 @@ pub(crate) fn stop_after_transport_failure() {
         stop_opmode("hardware transport failure");
     }
 }
+///a hardware link failed. id 0 is the control hub's uart link: everything depends on it. id 1 is the expansion
+///hub's own usb link: losing it must not take the control hub (and the whole teleop) down with it
+pub(crate) fn link_failure(id: u8) {
+    if id == 0 {
+        stop_after_transport_failure();
+    } else {
+        log::error!("expansion hub usb link {} lost; the control hub keeps working", id);
+    }
+}
 ///stops the running opmode (if any). the hardware threads keep running, so the next opmode starts normally.
 ///a stop sent while no opmode runs is dropped by Robot::new, so this is always safe to call
 pub(crate) fn stop_opmode(reason: &str) {
@@ -64,11 +73,14 @@ enum ServoCommandRequest {
     Single(&'static LynxHub, u8, f32),
     Multiple(&'static LynxHub, [f64; 6]),
 }
-static SERVO_COMMAND_SENDER: OnceLock<Sender<ServoCommandRequest>> = OnceLock::new();
+///servo commands carry the epoch they were queued in. close() starts a new epoch, so a command still queued
+///from an opmode that already stopped is dropped instead of re-enabling the servo pwm the SDK just turned off
+static SERVO_EPOCH: AtomicU64 = AtomicU64::new(0);
+static SERVO_COMMAND_SENDER: OnceLock<Sender<(u64, ServoCommandRequest)>> = OnceLock::new();
 
 fn initialize_servo_command_worker() {
     SERVO_COMMAND_SENDER.get_or_init(|| {
-        let (sender, receiver) = unbounded::<ServoCommandRequest>();
+        let (sender, receiver) = unbounded::<(u64, ServoCommandRequest)>();
         std::thread::Builder::new()
             .name("blaze-servo-commands".to_string())
             .spawn(move || {
@@ -79,7 +91,10 @@ fn initialize_servo_command_worker() {
                     //only the newest position of each servo matters. coalesce everything that queued up while we
                     //were sending, otherwise a slow bus (RS485) builds an ever-growing backlog and servos lag further and further behind
                     let mut pending: Vec<(&'static LynxHub, [f64; 6])> = vec![];
-                    for request in std::iter::once(request).chain(receiver.try_iter()) {
+                    for (epoch, request) in std::iter::once(request).chain(receiver.try_iter()) {
+                        if epoch != SERVO_EPOCH.load(Ordering::SeqCst) {
+                            continue;
+                        }
                         let (hub, positions) = match request {
                             ServoCommandRequest::Single(hub, port, position) => {
                                 if port as usize >= 6 || !position.is_finite() {
@@ -302,7 +317,16 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_run(
     to_run: jint
 ) {
     //with_env turns panics into java exceptions. a panic unwinding out of an extern "system" fn aborts the whole app
-    env.with_env(|_| -> Result<_, jni::errors::Error> { catch_or(|| {
+    env.with_env(|env| -> Result<_, jni::errors::Error> {
+        if !RUNNING.load(Ordering::SeqCst) {
+            //java calls initialize only once per app launch, so this is where every later opmode can find out that
+            //the hardware threads died. fail with a clear message instead of a teleop where nothing moves
+            log::error!("opmode started but blaze's hardware link died earlier");
+            env.throw_new(jni_str!("java/lang/IllegalStateException"),
+                jni_str!("BlazeFTC lost its connection to the hubs earlier. Restart the Robot Controller app (see logcat tag MyRust)."))?;
+            return Ok(());
+        }
+        catch_or(|| {
         set_allowed_to_send_dangerous_packets(true);
         //the previous opmode (or the SDK resetting hardware after it) may have changed motor powers behind our back
         [&HUB_0, &HUB_1].into_iter().filter_map(|hub| hub.get()).for_each(|hub| { hub.invalidate_motor_cache(); hub.invalidate_servo_state(); });
@@ -423,6 +447,13 @@ pub(crate) fn catch<F>(func: F, name: &str) where F: FnOnce() + UnwindSafe {
     if let Err(payload) = catch_unwind(func) {
         log_panic(name, payload.as_ref());
         stop_after_transport_failure();
+    }
+}
+///for the body of a thread that belongs to one hardware link (see link_failure)
+pub(crate) fn catch_link<F>(id: u8, func: F, name: &str) where F: FnOnce() + UnwindSafe {
+    if let Err(payload) = catch_unwind(func) {
+        log_panic(name, payload.as_ref());
+        link_failure(id);
     }
 }
 ///for threads that only serve the current opmode (java callbacks, telemetry, packet scheduling). a panic is
@@ -657,7 +688,7 @@ pub extern "system" fn Java_ro_sparktech24345_logicore_blaze_SparkBlazeFTC_setSe
             log::error!("cannot set servo power: servo command worker is not initialized");
             return;
         };
-        if sender.send(ServoCommandRequest::Single(hub, port as u8, position as f32)).is_err() {
+        if sender.send((SERVO_EPOCH.load(Ordering::SeqCst), ServoCommandRequest::Single(hub, port as u8, position as f32))).is_err() {
             log::error!("cannot set servo power: servo command worker has stopped");
         }
     }, "set servo power from java", || ()); Ok(()) }).resolve::<ThrowRuntimeExAndDefault>();
@@ -687,7 +718,7 @@ pub extern "system" fn Java_ro_sparktech24345_logicore_blaze_SparkBlazeFTC_setSe
             log::error!("cannot set servo powers: servo command worker is not initialized");
             return;
         };
-        if sender.send(ServoCommandRequest::Multiple(hub, positions)).is_err() {
+        if sender.send((SERVO_EPOCH.load(Ordering::SeqCst), ServoCommandRequest::Multiple(hub, positions))).is_err() {
             log::error!("cannot set servo powers: servo command worker has stopped");
         }
     }, "set servo powers from java", || ()); Ok(()) }).resolve::<ThrowRuntimeExAndDefault>();
@@ -753,6 +784,7 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_close(mut env: EnvU
         catch_or(|| {
             log::info!("trying to stop...");
             set_allowed_to_send_dangerous_packets(false);
+            SERVO_EPOCH.fetch_add(1, Ordering::SeqCst);
             [&HUB_0, &HUB_1].into_iter().filter_map(|hub| hub.get()).for_each(|hub| { hub.invalidate_motor_cache(); hub.invalidate_servo_state(); });
             if Robot::kill_channel().0.send(()).is_err() {
                 log::error!("could not send OpMode stop signal");

@@ -71,6 +71,11 @@ pub struct LynxHub {
     last_motor_power_sent_ns: [AtomicU64; 4],
     ///whether we already sent the pwm enable for each servo port since the last opmode start/stop
     servo_enabled: [AtomicBool; SERVO_PORTS],
+    ///last position sent to each servo this opmode (NaN = none). java only writes a servo when its position
+    ///changes, so after a lost write we resend these ourselves
+    last_servo_positions: Mutex<[f64; SERVO_PORTS]>,
+    ///set when a write to this hub was lost; the robot loop's tick then resends the servo positions
+    servo_resend_needed: AtomicBool,
     ///true = forward
     motor_directions: [AtomicBool; 4],
     motor_zero_power_behaviors: [AtomicU8; 4],
@@ -111,6 +116,8 @@ impl LynxHub {
             last_motor_powers: [const { AtomicI32::new(UNKNOWN_MOTOR_POWER) }; 4],
             last_motor_power_sent_ns: [const { AtomicU64::new(0) }; 4],
             servo_enabled: [const { AtomicBool::new(false) }; SERVO_PORTS],
+            last_servo_positions: Mutex::new([f64::NAN; SERVO_PORTS]),
+            servo_resend_needed: AtomicBool::new(false),
             motor_directions: [AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true)],
             sender: out,
             sdk_proxy,
@@ -264,10 +271,10 @@ impl LynxHub {
         log::trace!("lynx writing packet {}", packet);
         self.prepare_send_packet(packet)
     }
-    fn handle_output_disconnect(&self) {
+    fn handle_output_disconnect(&'static self) {
         log::error!("hardware output channel disconnected for hub {}; stopping robot", self.module.module_addr);
         self.invalidate_motor_cache();
-        crate::stop_after_transport_failure();
+        crate::link_failure(self.get_proxy().link_id());
     }
     pub fn send_lynx_packets(&'static self, lynx_command: Vec<crate::serialization::lynx_commands::base_lynx_command::LynxCommand>) -> Option<()> {
         let packets: Vec<Packet> = lynx_command.into_iter().map(|it| {
@@ -394,9 +401,31 @@ impl LynxHub {
         }
     }
     ///the SDK disables servo pwm when an opmode stops, so the enable has to be sent again afterwards
+    ///called when an opmode starts or stops: forget everything, including what to resend (resending after a stop
+    ///would undo the SDK disabling the servos)
     pub fn invalidate_servo_state(&self) {
         for enabled in &self.servo_enabled {
             enabled.store(false, Ordering::SeqCst);
+        }
+        self.servo_resend_needed.store(false, Ordering::SeqCst);
+        *self.last_servo_positions.lock().unwrap_or_else(|it| it.into_inner()) = [f64::NAN; SERVO_PORTS];
+    }
+    ///a write to this hub was lost (usb failure): resend motor powers, servo enables and servo positions
+    pub fn mark_outputs_lost(&self) {
+        self.invalidate_motor_cache();
+        for enabled in &self.servo_enabled {
+            enabled.store(false, Ordering::SeqCst);
+        }
+        self.servo_resend_needed.store(true, Ordering::SeqCst);
+    }
+    ///called from the robot loop's tick. resends the last servo positions after mark_outputs_lost
+    pub fn resend_servos_if_needed(&'static self) {
+        if !self.servo_resend_needed.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let positions = *self.last_servo_positions.lock().unwrap_or_else(|it| it.into_inner());
+        if positions.iter().any(|it| it.is_finite()) {
+            let _ = self.send_servo_commands(positions);
         }
     }
     ///positions are 0.0..=1.0, NaN leaves that servo alone
@@ -432,6 +461,12 @@ impl LynxHub {
         for servo in newly_enabled {
             self.servo_enabled[servo].store(true, Ordering::SeqCst);
         }
+        let mut last = self.last_servo_positions.lock().unwrap_or_else(|it| it.into_inner());
+        for (old, new) in last.iter_mut().zip(positions) {
+            if new.is_finite() {
+                *old = new;
+            }
+        }
         Some(())
     }
     pub fn send_servo_command(&'static self, servo: u8, position: f32) {
@@ -443,11 +478,9 @@ impl LynxHub {
         positions[servo as usize] = position as f64;
         let _ = self.send_servo_commands(positions);
     }
-    pub fn send_bulk_read(&'static self) {
-        let lynx_command = LynxGetBulkDataCommand(LynxGetBulkDataCommandData {});
-        if self.send_lynx_packet(lynx_command).is_none() {
-            return;
-        }
+    ///returns the request's message number; the response carries it as its reference number
+    pub fn send_bulk_read(&'static self) -> Option<u8> {
+        self.send_lynx_packet(LynxGetBulkDataCommand(LynxGetBulkDataCommandData {}))
     }
     pub fn set_direction(&self, motor: u8, direction: Direction) {
         self.motor_directions[motor as usize].store(direction == Forwards, Ordering::SeqCst);

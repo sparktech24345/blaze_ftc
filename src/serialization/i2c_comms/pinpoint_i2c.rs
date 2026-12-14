@@ -25,6 +25,9 @@ pub struct PinpointI2C {
     pub mistake_alert_sender: Option<Sender<Instant>>
 }
 impl I2CDevice<PinpointSnapshot, PinpointRegister> for PinpointI2C {
+    fn restart_read(&self) {
+        self.fire_bulk_read_request();
+    }
     fn get_location(&self) -> (&'static LynxHub, u8, u8) {
         (self.hub, self.bus, self.i2c_addr)
     }

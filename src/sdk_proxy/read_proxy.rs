@@ -4,7 +4,7 @@ use std::thread;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use log::log;
 use crate::control::hardware::{LynxHub, UnderlyingHw};
-use crate::{catch, HUB_0, HUB_1};
+use crate::{HUB_0, HUB_1};
 use crate::sdk_proxy::proxy::{IdTransform, TIMING_TRACKER};
 use crate::serialization::command::Command;
 use crate::serialization::packet::Packet;
@@ -24,7 +24,7 @@ pub fn generate_read_sdk_proxy(
     let (ftcsdk_read_sender, ftcsdk_read_receiver) = unbounded::<Packet>();
     let sdk_receive_input = ftcsdk_read_sender.clone();
     thread::spawn(move || {
-        catch(move || {
+        crate::catch_link(id, move || {
             let regular_read_sender = regular_read_sender.clone();
             let mut first = true;
             let mut first_packet = None;
@@ -34,7 +34,7 @@ pub fn generate_read_sdk_proxy(
                     Ok(packet) => packet,
                     Err(error) => {
                         log::error!("read proxy {} input disconnected: {}", id, error);
-                        crate::stop_after_transport_failure();
+                        crate::link_failure(id);
                         break;
                     }
                 };
@@ -42,7 +42,7 @@ pub fn generate_read_sdk_proxy(
                     log::info!("Got query interface response data! Writing directly to our code! {}", id);
                     if regular_read_sender.send(d).is_err() {
                         log::error!("read proxy {} consumer disconnected", id);
-                        crate::stop_after_transport_failure();
+                        crate::link_failure(id);
                         break;
                     }
                     continue;
@@ -53,7 +53,7 @@ pub fn generate_read_sdk_proxy(
                     first = false;
                     if ftcsdk_read_sender.send(d).is_err() {
                         log::error!("FTC read proxy {} consumer disconnected", id);
-                        crate::stop_after_transport_failure();
+                        crate::link_failure(id);
                         break;
                     }
                     continue;
@@ -64,7 +64,7 @@ pub fn generate_read_sdk_proxy(
                         log::info!("haven't received a different packet yet! reading normally... {}", id);
                         if ftcsdk_read_sender.send(d).is_err() {
                             log::error!("FTC read proxy {} consumer disconnected", id);
-                            crate::stop_after_transport_failure();
+                            crate::link_failure(id);
                             break;
                         }
                         continue;
@@ -96,7 +96,7 @@ pub fn generate_read_sdk_proxy(
                         );
                         if regular_read_sender.send(d).is_err() {
                             log::error!("read proxy {} consumer disconnected", id);
-                            crate::stop_after_transport_failure();
+                            crate::link_failure(id);
                             break;
                         }
                     }
@@ -113,7 +113,7 @@ pub fn generate_read_sdk_proxy(
                         Command::log_pack_id(d.reference_number, &it.1.old_pack, &d);
                         if ftcsdk_read_sender.send(d).is_err() {
                             log::error!("FTC read proxy {} consumer disconnected", id);
-                            crate::stop_after_transport_failure();
+                            crate::link_failure(id);
                             break;
                         }
                     }

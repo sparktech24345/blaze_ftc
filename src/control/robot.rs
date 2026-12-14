@@ -39,6 +39,8 @@ pub struct Robot {
     generation: u64,
     ///set once the target channel disconnected, so select! stops returning it (a disconnected channel is always ready)
     target_channel_dead: AtomicBool,
+    ///set once the expansion hub's receive channel disconnected (its link died); stop selecting on it
+    hub_1_channel_dead: AtomicBool,
     last_tick_ms: AtomicU64,
 }
 ///bumped for every new Robot. an event loop whose robot is no longer the newest exits, so a previous opmode's
@@ -100,6 +102,7 @@ impl Robot {
             proxy_interceptors_init_hub_1: Some(vec![]),
             generation,
             target_channel_dead: AtomicBool::new(false),
+            hub_1_channel_dead: AtomicBool::new(false),
             last_tick_ms: AtomicU64::new(0),
         }
     }
@@ -252,7 +255,10 @@ impl Robot {
                     }
                     Err(error) => {
                         log::error!("hub 1 receive channel disconnected: {}", error);
-                        crate::stop_after_transport_failure();
+                        self.hub_1_channel_dead.store(true, Ordering::Relaxed);
+                        if let Some(hub) = self.hub_1 {
+                            crate::link_failure(hub.get_proxy().link_id());
+                        }
                     }
                 }
             }
@@ -288,6 +294,10 @@ impl Robot {
             return;
         }
         self.last_tick_ms.store(now, Ordering::Relaxed);
+        self.hub_0.resend_servos_if_needed();
+        if let Some(hub) = self.hub_1 {
+            hub.resend_servos_if_needed();
+        }
         for (x, handler) in self.hub_0_handlers.iter().chain(self.hub_1_handlers.iter()).enumerate() {
             Self::catch_user_function(|| lock(handler).on_tick(&self), || format!("bulk read handler {} tick", x), &self.telemetry);
         }
@@ -324,7 +334,7 @@ impl Robot {
         match self.hub_1 {
             None => never,
             Some(it) => {
-                if it.is_over_rs.is_some() { never } else { &it.receiver }
+                if it.is_over_rs.is_some() || self.hub_1_channel_dead.load(Ordering::Relaxed) { never } else { &it.receiver }
             }
         }
     }
@@ -333,6 +343,7 @@ impl Robot {
             //Ack(_) => {/*ignore this. that's literally the _entire_ point of this project*/},
             _ => {
                 log::trace!("handling packet 0 rn{}", data.reference_number);
+                let reference = data.reference_number;
                 let mut data = match self.hub_0.should_consume(&data) {
                     None => {
                         //handle expansion hub ig
@@ -340,7 +351,7 @@ impl Robot {
                     }
                     Some(it) => {
                         for x in 0..self.hub_0_handlers.len() {
-                            Self::catch_user_function(|| lock(&self.hub_0_handlers[x]).update(&self, &it),
+                            Self::catch_user_function(|| lock(&self.hub_0_handlers[x]).update_with_reference(&self, &it, reference),
                                                       || format!("hub 0 handler {}", x), &self.telemetry);
                             if Self::stop_requested() {
                                 break;
@@ -368,7 +379,7 @@ impl Robot {
                     }
                     Some(it) => {
                         for x in 0..self.hub_1_handlers.len() {
-                            Self::catch_user_function(|| lock(&self.hub_1_handlers[x]).update(&self, &it),
+                            Self::catch_user_function(|| lock(&self.hub_1_handlers[x]).update_with_reference(&self, &it, reference),
                                                       || format!("hub 1 handler {}", x), &self.telemetry);
                             if Self::stop_requested() {
                                 break;
@@ -490,6 +501,10 @@ pub trait GamepadHandler: Send + UnwindSafe {
 }
 pub trait BulkReadHandler: Send + UnwindSafe {
     fn update(&mut self, robot: &Robot, data: &LynxGetBulkDataResponseData);
+    ///like update, plus the response's reference number (= the message number of the request it answers)
+    fn update_with_reference(&mut self, robot: &Robot, data: &LynxGetBulkDataResponseData, _reference: u8) {
+        self.update(robot, data)
+    }
     ///called about every TICK_INTERVAL whether or not data arrived (e.g. to notice a lost response)
     fn on_tick(&mut self, _robot: &Robot) {}
 }

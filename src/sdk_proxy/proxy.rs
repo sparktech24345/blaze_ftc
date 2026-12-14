@@ -13,6 +13,8 @@ use crate::threads::timing_analyzer::TimingAnalyzer;
 pub static TIMING_TRACKER: LazyLock<TimingAnalyzer> = LazyLock::new(|| TimingAnalyzer::new());
 pub struct Proxy {
     running: &'static AtomicBool,
+    ///0 = control hub uart link, 1 = expansion hub usb link (see crate::link_failure)
+    id: u8,
     /**
      * This is the channel that the sdk should send into
      */
@@ -42,6 +44,7 @@ impl Proxy {
         let (receive, sdk_receive, sdk_receive_input) = generate_read_sdk_proxy(direct_receive, ftc_packets.clone(), running, id);
         (send, receive, Proxy {
             running,
+            id,
             sdk_send,
             sdk_receive,
             sdk_receive_input,
@@ -51,6 +54,9 @@ impl Proxy {
             interceptors: Mutex::new(vec![]),
             message_list
         })
+    }
+    pub(crate) fn link_id(&self) -> u8 {
+        self.id
     }
     ///returns whether the packet was actually sent
     pub fn write(&self, packet: Packet, wait: Option<&'static LynxHub>) -> bool {
@@ -73,7 +79,7 @@ impl Proxy {
             }
             if self.sdk_send.send(pack).is_err() {
                 log::error!("SDK write queue disconnected; stopping robot");
-                crate::stop_after_transport_failure();
+                crate::link_failure(self.id);
                 false
             } else {
                 true
@@ -97,7 +103,7 @@ impl Proxy {
                     Err(RecvTimeoutError::Timeout) => return Vec::new(),
                     Err(RecvTimeoutError::Disconnected) => {
                         log::error!("FTC response queue disconnected");
-                        crate::stop_after_transport_failure();
+                        crate::link_failure(self.id);
                         return Vec::new();
                     }
                 }
@@ -109,7 +115,7 @@ impl Proxy {
             for byte in data {
                 if tx.send(byte).is_err() {
                     log::error!("FTC read buffer disconnected");
-                    crate::stop_after_transport_failure();
+                    crate::link_failure(self.id);
                     return Vec::new();
                 }
             }
@@ -134,7 +140,7 @@ impl Proxy {
                         Ok(byte) => byte,
                         Err(error) => {
                             log::error!("FTC read buffer disconnected: {}", error);
-                            crate::stop_after_transport_failure();
+                            crate::link_failure(self.id);
                             return Vec::new();
                         }
                     };
@@ -146,7 +152,7 @@ impl Proxy {
                         Ok(byte) => byte,
                         Err(error) => {
                             log::error!("FTC read buffer disconnected: {}", error);
-                            crate::stop_after_transport_failure();
+                            crate::link_failure(self.id);
                             return Vec::new();
                         }
                     };
@@ -162,7 +168,7 @@ impl Proxy {
                 Ok(byte) => temp.push(byte),
                 Err(error) => {
                     log::error!("FTC read buffer disconnected: {}", error);
-                    crate::stop_after_transport_failure();
+                    crate::link_failure(self.id);
                     break;
                 }
             }

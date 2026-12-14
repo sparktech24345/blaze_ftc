@@ -23,6 +23,9 @@ pub struct OctoQuadI2C {
 	read_mode: ReadMode
 }
 impl I2CDevice<OctoQuadSnapshot, OctoQuadRegisters> for OctoQuadI2C {
+	fn restart_read(&self) {
+		self.fire_bulk_read_request();
+	}
 	fn get_location(&self) -> (&'static LynxHub, u8, u8) {
 		(self.hub, self.bus, self.i2c_addr)
 	}

@@ -179,9 +179,44 @@ pub struct JNICrossBulkReadHandler {
     datas: usize,
     hub: &'static LynxHub,
     scheduled: bool,
-    ///last time a response arrived, or we (re)started the request chain
-    last_activity: Instant,
+    chain: BulkReadChain,
     restarts: usize,
+}
+///bookkeeping for the bulk read request chain: each response to one of our requests triggers the next request
+struct BulkReadChain {
+    ///message numbers of our requests that haven't been answered yet. only a response to one of these continues
+    ///the chain, so a late response to a request we already gave up on can't start a second chain
+    in_flight: Vec<u8>,
+    ///how many requests we keep in flight (attachBulkRead property, normally 1)
+    chains: usize,
+    ///last time a response to one of our requests arrived, or we (re)started the chain
+    last_activity: Instant,
+}
+impl BulkReadChain {
+    fn new(in_flight: Vec<u8>, chains: usize, now: Instant) -> Self {
+        BulkReadChain { in_flight, chains, last_activity: now }
+    }
+    ///a response arrived. returns whether it answered one of our requests, i.e. whether to send the next one
+    fn on_response(&mut self, reference: u8, now: Instant) -> bool {
+        if let Some(index) = self.in_flight.iter().position(|it| *it == reference) {
+            self.in_flight.swap_remove(index);
+            self.last_activity = now;
+            true
+        } else { false }
+    }
+    ///how many requests to send now because the outstanding ones look lost. forgets those, so if their responses
+    ///still come they are only data
+    fn restart_if_lost(&mut self, now: Instant) -> usize {
+        if now.saturating_duration_since(self.last_activity) < BULK_READ_LOST_AFTER {
+            return 0;
+        }
+        self.in_flight.clear();
+        self.last_activity = now;
+        self.chains
+    }
+    fn sent(&mut self, id: u8) {
+        self.in_flight.push(id);
+    }
 }
 ///each bulk read response triggers the next request, so one lost response (checksum error, usb resync) would
 ///end the chain and freeze that hub's data for the rest of the opmode. a response normally takes ~2 ms, so after
@@ -189,14 +224,46 @@ pub struct JNICrossBulkReadHandler {
 const BULK_READ_LOST_AFTER: Duration = Duration::from_millis(100);
 impl BulkReadHandler for JNICrossBulkReadHandler {
     fn update(&mut self, robot: &Robot, data: &LynxGetBulkDataResponseData) {
+        //without a reference number we can't tell which request this answers: deliver it, don't touch the chain
+        self.deliver(data);
+    }
+    fn update_with_reference(&mut self, _robot: &Robot, data: &LynxGetBulkDataResponseData, reference: u8) {
         if self.datas < 5 {
             log::info!("got a br data! {}", self.datas)
         }
         handle_keep_sending(&self.resend_rx, &mut self.sending);
-        self.last_activity = Instant::now();
-        if self.sending && !self.scheduled {
-            self.hub.send_bulk_read();
+        if self.chain.on_response(reference, Instant::now()) && self.sending && !self.scheduled {
+            self.send_request();
         }
+        //a response we weren't waiting for (late answer to a request we already replaced) is still fresh data
+        self.deliver(data);
+    }
+    fn on_tick(&mut self, _robot: &Robot) {
+        handle_keep_sending(&self.resend_rx, &mut self.sending);
+        if !self.sending || self.scheduled {
+            return;
+        }
+        let to_send = self.chain.restart_if_lost(Instant::now());
+        if to_send == 0 {
+            return;
+        }
+        self.restarts += 1;
+        if self.restarts <= 5 || self.restarts % 100 == 0 {
+            log::info!("no bulk read response from hub {} for {:?}, sending a new request (restart #{})",
+                self.hub.module.module_addr, BULK_READ_LOST_AFTER, self.restarts);
+        }
+        for _ in 0..to_send {
+            self.send_request();
+        }
+    }
+}
+impl JNICrossBulkReadHandler {
+    fn send_request(&mut self) {
+        if let Some(id) = self.hub.send_bulk_read() {
+            self.chain.sent(id);
+        }
+    }
+    fn deliver(&mut self, data: &LynxGetBulkDataResponseData) {
         match self.bulk_data_tx.send((*data).clone()) {
             Ok(()) => {}
             Err(it) => {
@@ -205,19 +272,6 @@ impl BulkReadHandler for JNICrossBulkReadHandler {
             }
         }
         self.datas += 1;
-    }
-    fn on_tick(&mut self, _robot: &Robot) {
-        handle_keep_sending(&self.resend_rx, &mut self.sending);
-        if !self.sending || self.scheduled || self.last_activity.elapsed() < BULK_READ_LOST_AFTER {
-            return;
-        }
-        self.restarts += 1;
-        if self.restarts <= 5 || self.restarts % 100 == 0 {
-            log::info!("no bulk read response from hub {} for {:?}, sending a new request (restart #{})",
-                self.hub.module.module_addr, self.last_activity.elapsed(), self.restarts);
-        }
-        self.last_activity = Instant::now();
-        self.hub.send_bulk_read();
     }
 }
 impl JNICrossBulkReadHandler {
@@ -235,6 +289,7 @@ impl JNICrossBulkReadHandler {
         } else { robot.hub_1? };
 
         log::info!("get prop {}: {:?}", format!("bulkReadUpdateFreq{}", ctrl), robot.get_property(&format!("bulkReadUpdateFreq{}", ctrl)));
+        let mut first_requests = vec![];
         let allowed = is_ctrl || (HUB_1.get().map(|it| it.is_over_rs.is_none()) == Some(true));
         let sched = if let Some(freq) = robot.get_property(&format!("bulkReadUpdateFreq{}", ctrl)) && allowed {
             let micros: u64 = freq.parse().unwrap_or(5_000);//5 ms default
@@ -247,24 +302,26 @@ impl JNICrossBulkReadHandler {
         } else {
             log::info!("firing bulk reads!");
             for _ in 0..num {
-                hub.send_bulk_read();
+                if let Some(id) = hub.send_bulk_read() {
+                    first_requests.push(id);
+                }
                 thread::sleep(Duration::from_millis(1)); //start them staggered
             }
             false
         };
 
-        let handler = Self::new(callback_name, robot, hub, sched);
+        let handler = Self::new(callback_name, robot, hub, sched, first_requests, num.max(1));
         if is_ctrl {robot.add_hub_0_handler(handler)} else {robot.add_hub_1_handler(handler)};
         Some(())
     }
-    fn new(name: String, robot: &mut Robot, hub: &'static LynxHub, scheduled: bool) -> Self {
+    fn new(name: String, robot: &mut Robot, hub: &'static LynxHub, scheduled: bool, in_flight: Vec<u8>, chains: usize) -> Self {
         log::info!("creating new jni cross handler! (br)");
         let (bulk_data_tx, bulk_data_rx) = unbounded();
         let (resend_tx, resend_rx) = unbounded();
         let (kill_tx, kill_rx) = unbounded();
         robot.add_kill_signal_sender(kill_tx);
         spawn_java_thread(name, resend_tx, bulk_data_rx, kill_rx, true);
-        Self { bulk_data_tx, resend_rx, sending: true, datas: 0, hub, scheduled, last_activity: Instant::now(), restarts: 0 }
+        Self { bulk_data_tx, resend_rx, sending: true, datas: 0, hub, scheduled, chain: BulkReadChain::new(in_flight, chains, Instant::now()), restarts: 0 }
     }
 }
 fn handle_keep_sending(resend_rx: &Receiver<bool>, sending: &mut bool) {
@@ -397,4 +454,43 @@ fn deliver_to_java<'local>(env: &mut Env<'local>, blazeftc_class: &JClass, jstr:
     //free it on every path: this thread never pops its jni frame
     env.delete_local_ref(output);
     stop
+}
+
+#[cfg(test)]
+mod bulk_read_chain_tests {
+    use super::*;
+
+    #[test]
+    fn only_responses_to_our_requests_continue_the_chain() {
+        let t0 = Instant::now();
+        let mut chain = BulkReadChain::new(vec![7], 1, t0);
+        assert!(chain.on_response(7, t0), "answer to our request continues the chain");
+        assert!(!chain.on_response(7, t0), "the same request can't be answered twice");
+        assert!(!chain.on_response(9, t0), "a response we never asked for doesn't continue it");
+    }
+
+    #[test]
+    fn a_lost_response_restarts_the_chain_once() {
+        let t0 = Instant::now();
+        let mut chain = BulkReadChain::new(vec![7], 1, t0);
+        assert_eq!(chain.restart_if_lost(t0 + Duration::from_millis(50)), 0, "not lost yet");
+        assert_eq!(chain.restart_if_lost(t0 + BULK_READ_LOST_AFTER), 1, "lost: send one new request");
+        chain.sent(8);
+        assert_eq!(chain.restart_if_lost(t0 + BULK_READ_LOST_AFTER + Duration::from_millis(10)), 0, "just restarted");
+    }
+
+    #[test]
+    fn a_late_response_after_a_restart_does_not_start_a_second_chain() {
+        let t0 = Instant::now();
+        let mut chain = BulkReadChain::new(vec![7], 1, t0);
+        //request 7 is slow, we give up on it and send 8
+        assert_eq!(chain.restart_if_lost(t0 + BULK_READ_LOST_AFTER), 1);
+        chain.sent(8);
+        //now 7's late response arrives: it's data, but must not trigger another request
+        assert!(!chain.on_response(7, t0 + BULK_READ_LOST_AFTER + Duration::from_millis(1)));
+        //8's response continues the one chain
+        assert!(chain.on_response(8, t0 + BULK_READ_LOST_AFTER + Duration::from_millis(2)));
+        chain.sent(9);
+        assert_eq!(chain.in_flight, vec![9], "exactly one request in flight");
+    }
 }

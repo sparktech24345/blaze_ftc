@@ -22,14 +22,14 @@ pub fn start_usb_write_thread() -> Sender<Packets> {
     thread::spawn(move || {
         let Some(vm) = JAVA_VM.get() else {
             log::error!("USB write worker started before Java VM initialization");
-            crate::stop_after_transport_failure();
+            usb_link_lost();
             return;
         };
         let res = vm.attach_current_thread(move |env: &mut Env| -> Result<(), jni::errors::Error> {
             let rx = rx;
             let Some(object) = BLAZEFTC_CLASS.get().map(Global::as_obj) else {
                 log::error!("USB write worker started before BlazeFTC initialization");
-                crate::stop_after_transport_failure();
+                usb_link_lost();
                 return Ok(());
             };
             let class_loader = get_class_loader(env, object);
@@ -41,7 +41,7 @@ pub fn start_usb_write_thread() -> Sender<Packets> {
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => {
                         log::error!("USB write queue disconnected");
-                        crate::stop_after_transport_failure();
+                        usb_link_lost();
                         break;
                     }
                 };
@@ -51,12 +51,17 @@ pub fn start_usb_write_thread() -> Sender<Packets> {
                         //this batch is lost. the usb link only carries the expansion hub, so forget what we think
                         //its outputs are: the next writes then resend motor powers and servo enables
                         if let Some(hub) = crate::HUB_1.get() {
-                            hub.invalidate_motor_cache();
-                            hub.invalidate_servo_state();
+                            hub.mark_outputs_lost();
                         }
-                        if !failures.failed(env, "write", &error) {
-                            crate::stop_after_transport_failure();
-                            break;
+                        failures.failed(env, "write", &error);
+                        //while the link is down the robot keeps queueing writes. never replay those stale commands
+                        //once it's back: drop them, the invalidated caches make the next loop resend current values
+                        let mut dropped = 0usize;
+                        while rx.try_recv().is_ok() {
+                            dropped += 1;
+                        }
+                        if dropped > 0 {
+                            log::trace!("dropped {} stale usb write batches", dropped);
                         }
                     }
                 }
@@ -67,15 +72,22 @@ pub fn start_usb_write_thread() -> Sender<Packets> {
             Ok(()) => log::info!("USB Write Thread Dead"),
             Err(error) => {
                 log::error!("USB write worker failed: {}", error);
-                crate::stop_after_transport_failure();
+                usb_link_lost();
             }
         }
     });
     tx
 }
-///a usb read/write can fail for a moment (esd, a loose cable). retry for a while before declaring the hub lost
-const MAX_CONSECUTIVE_USB_FAILURES: u32 = 50;
-const USB_RETRY_DELAY: Duration = Duration::from_millis(20);
+///this usb link only carries the expansion hub. whatever happens to it must never touch the global RUNNING flag:
+///that would also stop the control hub (its uart link is fine) and with it the whole teleop
+fn usb_link_lost() {
+    log::error!("expansion hub usb link lost; the control hub keeps working");
+}
+///a usb read/write can fail for a moment (esd, a loose cable, an expansion hub brownout). retry quickly at first,
+///then slower, but never give up: if the hub comes back, so does its data
+const FAST_RETRIES: u32 = 50;
+const FAST_RETRY_DELAY: Duration = Duration::from_millis(20);
+const SLOW_RETRY_DELAY: Duration = Duration::from_millis(250);
 #[derive(Default)]
 struct UsbFailures {
     consecutive: u32,
@@ -87,21 +99,20 @@ impl UsbFailures {
         }
         self.consecutive = 0;
     }
-    ///clears the pending java exception (any later jni call on this thread would fail otherwise) and waits.
-    ///returns false once the failures have gone on long enough that the link is considered dead
-    fn failed(&mut self, env: &mut Env, what: &str, error: &jni::errors::Error) -> bool {
+    ///clears the pending java exception (any later jni call on this thread would fail otherwise) and waits
+    fn failed(&mut self, env: &mut Env, what: &str, error: &jni::errors::Error) {
+        let describe = self.consecutive < 5 || self.consecutive % 100 == 0;
         if env.exception_check() {
-            env.exception_describe();
+            if describe {
+                env.exception_describe();
+            }
             env.exception_clear();
         }
         self.consecutive += 1;
-        log::error!("USB {} failed ({}/{}): {}", what, self.consecutive, MAX_CONSECUTIVE_USB_FAILURES, error);
-        if self.consecutive >= MAX_CONSECUTIVE_USB_FAILURES {
-            log::error!("USB {} kept failing, giving up on the expansion hub", what);
-            return false;
+        if describe {
+            log::error!("USB {} failed ({} times in a row): {}", what, self.consecutive, error);
         }
-        thread::sleep(USB_RETRY_DELAY);
-        true
+        thread::sleep(if self.consecutive < FAST_RETRIES { FAST_RETRY_DELAY } else { SLOW_RETRY_DELAY });
     }
 }
 fn do_write_thread(env: &mut Env, class: &JClass, packets: Packets) -> Result<(), jni::errors::Error> {
@@ -122,7 +133,7 @@ pub fn start_usb_read_thread() -> Receiver<Packet> {
     thread::spawn(move || {
         let Some(vm) = JAVA_VM.get() else {
             log::error!("USB read worker started before Java VM initialization");
-            crate::stop_after_transport_failure();
+            usb_link_lost();
             return;
         };
         let res = vm.attach_current_thread(move |env: &mut Env| -> Result<(), jni::errors::Error> {
@@ -130,7 +141,7 @@ pub fn start_usb_read_thread() -> Receiver<Packet> {
             let tx = tx;
             let Some(object) = BLAZEFTC_CLASS.get().map(Global::as_obj) else {
                 log::error!("USB read worker started before BlazeFTC initialization");
-                crate::stop_after_transport_failure();
+                usb_link_lost();
                 return Ok(());
             };
             let class_loader = get_class_loader(env, object);
@@ -148,17 +159,14 @@ pub fn start_usb_read_thread() -> Receiver<Packet> {
                         failures.succeeded();
                         if tx.send(it).is_err() {
                             log::error!("USB read queue disconnected");
-                            crate::stop_after_transport_failure();
+                            usb_link_lost();
                             break;
                         }
                     }
                     Err(error) => {
                         //we may have stopped mid-packet, so find the next frame start again
                         assume_locked = false;
-                        if !failures.failed(env, "read", &error) {
-                            crate::stop_after_transport_failure();
-                            break;
-                        }
+                        failures.failed(env, "read", &error);
                     }
                 }
             }
@@ -168,7 +176,7 @@ pub fn start_usb_read_thread() -> Receiver<Packet> {
             Ok(()) => log::info!("USB Read Thread Dead"),
             Err(error) => {
                 log::error!("USB read worker failed: {}", error);
-                crate::stop_after_transport_failure();
+                usb_link_lost();
             }
         }
     });

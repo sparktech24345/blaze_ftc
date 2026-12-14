@@ -96,6 +96,7 @@ pub fn generate_write_sdk_proxy(
         match panic::catch_unwind(move || {
             while running.load(Ordering::SeqCst) {
                 if !do_proxy(&regular_rx, &ftcsdk_rx, &current_things, &to_write, &packets_to_watch) {
+                    crate::link_failure(id);
                     break;
                 }
             }
@@ -110,7 +111,7 @@ pub fn generate_write_sdk_proxy(
                 } else {
                     log::info!("Caught unknown panic type");
                 }
-                crate::stop_after_transport_failure();
+                crate::link_failure(id);
             }
         };
         println!("write sdk proxy exiting");
@@ -125,7 +126,6 @@ fn do_proxy(regular_rx: &Receiver<Packets>, ftcsdk_rx: &Receiver<Packet>, curren
             log::trace!("ftc write proxy: got our packet");
             let Ok(mut packets) = msg else {
                 log::error!("regular SDK write proxy input disconnected");
-                crate::stop_after_transport_failure();
                 return false;
             };
             for packet in &mut packets {
@@ -136,14 +136,12 @@ fn do_proxy(regular_rx: &Receiver<Packets>, ftcsdk_rx: &Receiver<Packet>, curren
             }
             if to_write.send(packets).is_err() {
                 log::error!("hardware write queue disconnected; stopping robot");
-                crate::stop_after_transport_failure();
                 return false;
             }
         }
         recv(ftcsdk_rx) -> msg => {
             let Ok(mut packet) = msg else {
                 log::error!("FTC SDK write proxy input disconnected");
-                crate::stop_after_transport_failure();
                 return false;
             };
             log::trace!("ftc write proxy: got FTC packet, msg num:{}, ref num:{}", packet.message_number, packet.reference_number);
@@ -170,7 +168,6 @@ fn do_proxy(regular_rx: &Receiver<Packets>, ftcsdk_rx: &Receiver<Packet>, curren
             lock.push(transform);
             if to_write.send(packet.into()).is_err() {
                 log::error!("hardware write queue disconnected; stopping robot");
-                crate::stop_after_transport_failure();
                 return false;
             }
         }

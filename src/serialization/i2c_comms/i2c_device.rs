@@ -22,6 +22,9 @@ pub trait I2CDevice<T, R> : Send + Sync + UnwindSafe + RefUnwindSafe where R: In
     //fn try_interpret_response(&mut self, packet: Packet) -> I2CDeviceResult<T>;
     ///hub, bus, i2c addr
     fn get_location(&self) -> (&'static LynxHub, u8, u8);
+    ///starts a new read cycle. the handler normally does this when data arrives, so a read cycle that ends
+    ///without data (short read) has to restart itself or the device would never be read again
+    fn restart_read(&self) {}
     fn get_read_mode(&self) -> u8;
     ///how many bytes a read has to return before it can be turned into a T. shorter reads (e.g. the device
     ///NACKed the transaction) are dropped instead of being handed to T::from. 0 means don't check.
@@ -84,6 +87,11 @@ pub trait I2CDevice<T, R> : Send + Sync + UnwindSafe + RefUnwindSafe where R: In
                     if resp.data.len() < self.expected_read_len() {
                         log::info!("i2c read {} only returned {} of {} bytes (status {}), dropping it",
                             packet.reference_number, resp.data.len(), self.expected_read_len(), resp.i2c_status);
+                        //no data means the handler won't request the next read, so do it here (a scheduled device is
+                        //re-read by the scheduler anyway)
+                        if self.get_packet_utils().1.is_none() {
+                            self.restart_read();
+                        }
                         return I2CDeviceResult::Nack(format!("short read, status {}", resp.i2c_status));
                     }
                     let mode = self.get_read_mode();
