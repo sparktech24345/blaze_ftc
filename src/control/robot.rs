@@ -1,12 +1,11 @@
 use std::fmt::Debug;
-use std::panic::{catch_unwind, panic_any, RefUnwindSafe, UnwindSafe};
+use std::panic::{catch_unwind, panic_any, AssertUnwindSafe, RefUnwindSafe, UnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::thread::sleep;
 use std::time::Duration;
 use crossbeam_channel::{Sender, Receiver, select, unbounded, never};
-use crate::{catch, get_prop, get_property_channels, get_property_names, properties_contains, put_prop, reset_properties};
+use crate::{get_prop, get_property_channels, get_property_names, properties_contains, reset_properties};
 use crate::control::gamepad::Gamepad;
 use crate::control::hardware::{LynxHub};
 use crate::control::hardware::UnderlyingHw::DirectProxy;
@@ -49,7 +48,11 @@ impl Robot {
     pub fn new(hub_0: &'static LynxHub, hub_1: Option<&'static LynxHub>,
                gamepad_receiver: &'static Receiver<(Vec<u8>, Vec<u8>)>, telemetry: &'static Telemetry,
                initializer: fn(&mut Robot) -> ())-> Robot {
-        Self::kill_channel();
+        //a kill sent while no robot was running (e.g. an opmode stopped during init) must not stop this one.
+        //java only calls close after run returns, so anything already in the channel is stale
+        while Self::kill_channel().1.try_recv().is_ok() {
+            log::info!("dropping stale kill message");
+        }
         Self::is_running().store(true, Ordering::SeqCst);
         Robot {
             hub_0,
@@ -114,13 +117,20 @@ impl Robot {
 
         //start the reactor thread. later this may be a threadpool. idk.
         thread::spawn(move || {
-            catch(move || {
-                let robot = arc_self;
+            let robot = arc_self;
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
                 while Self::is_running().load(Ordering::SeqCst) {
                     robot.run()
                 }
-                log::info!("main robot thread exited!")
-            }, "main robot thread")
+            })) {
+                log::error!("robot event loop panicked: {:?}", payload);
+                crate::stop_after_transport_failure();
+                if catch_unwind(AssertUnwindSafe(|| robot.on_kill_signal())).is_err() {
+                    log::error!("robot cleanup also panicked after event-loop failure");
+                }
+                Self::is_running().store(false, Ordering::SeqCst);
+            }
+            log::info!("main robot thread exited!");
         });
         //spawn MainThread. note that it *does not* have Robot access, which is intentional.
         //hardware things should be handled in hardware threads.
@@ -136,74 +146,125 @@ impl Robot {
                     if let Some(_opmodestop) = it.downcast_ref::<OpModeStop>() {
                         log::info!("MainThread Stopped");
                     } else {
-                        //user code panicked.
-                        log::error!("User panic: {:?}", it);
-                        panic_any(it);//just rethrow it. remember people: don't panic!
+                        log::error!("user OpMode thread panicked: {:?}", it);
+                        if Self::kill_channel().0.send(()).is_err() {
+                            log::error!("could not notify robot loop after OpMode panic");
+                        }
                     }
                 }
             }
         });
     }
     fn run(&self) {
+        //select! picks randomly between ready channels, so without this a stop request could wait behind a
+        //pile of bulk reads whose handlers keep writing motor powers while the SDK is trying to stop the robot
+        if Self::kill_channel().1.try_recv().is_ok() {
+            self.on_kill_signal();
+            return;
+        }
         let never = never();
         select! {
             recv(self.target_receiver.as_ref().unwrap()) -> msg => {
-                log::trace!("got new target");
-                let data: Box<dyn ThreadSafe> = msg.unwrap();
-                self.put_target(data);
+                match msg {
+                    Ok(data) => {
+                        log::trace!("got new target");
+                        self.put_target(data);
+                    }
+                    Err(error) => {
+                        log::error!("robot target channel disconnected: {}", error);
+                        crate::stop_after_transport_failure();
+                    }
+                }
             }
             recv(self.gamepad_receiver) -> msg => {
-                log::trace!("got new gp");
-                let data = msg.unwrap();
-                let mut gp0 = Gamepad::new();
-                gp0.read_into(data.0.as_slice());
-                let mut gp1 = Gamepad::new();
-                gp1.read_into(data.1.as_slice());
-                for x in 0..self.gp_handlers.len() {
-                    Self::catch_user_function(|| self.gp_handlers[x].lock().expect("failed to lock gp0 handler").update(&self, &gp0, &gp1),
-                        || format!("gp handler {}", x), &self.telemetry);
+                match msg {
+                    Ok(data) => {
+                        log::trace!("got new gp");
+                        let mut gp0 = Gamepad::new();
+                        gp0.read_into(data.0.as_slice());
+                        let mut gp1 = Gamepad::new();
+                        gp1.read_into(data.1.as_slice());
+                        for x in 0..self.gp_handlers.len() {
+                            Self::catch_user_function(|| self.gp_handlers[x].lock().expect("failed to lock gp0 handler").update(&self, &gp0, &gp1),
+                                || format!("gp handler {}", x), &self.telemetry);
+                            if !crate::RUNNING.load(Ordering::SeqCst) {
+                                break;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        log::error!("gamepad channel disconnected: {}", error);
+                        crate::stop_after_transport_failure();
+                    }
                 }
             }
             recv(self.hub_0.receiver) -> msg => {
-                log::trace!("got new packet");
-                let data = msg.unwrap();
-                self.handle_packet(data);
-            }
-            recv(self.get_hub_1_receiver(&never)) -> msg => {
-                log::trace!("got new packet - hub 2");
-                let data = msg.unwrap();
-                self.handle_packet(data);
-            }
-            recv(get_property_channels().1) -> msg => {
-                let (key, value) = msg.unwrap();
-                log::info!("got new property - key `{}`, value `{}`", key, value);
-                self.property_handlers.iter().for_each(|it| {
-                    it.lock().unwrap().update(&self, &key, &value);
-                });
-            }
-            recv(Self::kill_channel().1) -> _ => {
-                log::info!("STOPPING OPMODE!");
-                //should stop us from running
-                Self::is_running().store(false, Ordering::SeqCst);
-                log::info!("Opmode status --- running: {}", Self::is_running().load(Ordering::SeqCst));
-                if let DirectProxy(proxy) = &self.hub_0.sdk_proxy {//clean up reactors in proxies
-                    proxy.remove_interceptors();
-                }
-                if let Some(hub) = &self.hub_1 {
-                    if let DirectProxy(proxy) = &hub.sdk_proxy {
-                        proxy.remove_interceptors();
+                match msg {
+                    Ok(data) => {
+                        log::trace!("got new packet");
+                        self.handle_packet(data);
+                    }
+                    Err(error) => {
+                        log::error!("hub 0 receive channel disconnected: {}", error);
+                        crate::stop_after_transport_failure();
                     }
                 }
-                for i in &self.kill_signal_txs {
-                    log::info!("killing... {:?}", i.send(()));
-                    let _ = i.send(());//just swallow any disconnect errors
+            }
+            recv(self.get_hub_1_receiver(&never)) -> msg => {
+                match msg {
+                    Ok(data) => {
+                        log::trace!("got new packet - hub 2");
+                        self.handle_packet(data);
+                    }
+                    Err(error) => {
+                        log::error!("hub 1 receive channel disconnected: {}", error);
+                        crate::stop_after_transport_failure();
+                    }
                 }
-                for i in &self.on_kill_handlers {
-                    i.lock().unwrap().on_kill(&self);
+            }
+            recv(get_property_channels().1) -> msg => {
+                match msg {
+                    Ok((key, value)) => {
+                        log::info!("got new property - key `{}`, value `{}`", key, value);
+                        for handler in &self.property_handlers {
+                            Self::catch_user_function(|| handler.lock().expect("failed to lock property handler").update(&self, &key, &value),
+                                || "property handler".to_string(), &self.telemetry);
+                            if !crate::RUNNING.load(Ordering::SeqCst) {
+                                break;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        log::error!("property channel disconnected: {}", error);
+                        crate::stop_after_transport_failure();
+                    }
                 }
-                reset_properties();
+            }
+            recv(Self::kill_channel().1) -> _ => {
+                self.on_kill_signal();
             }
         }
+    }
+    fn on_kill_signal(&self) {
+        log::info!("STOPPING OPMODE!");
+        //should stop us from running
+        Self::is_running().store(false, Ordering::SeqCst);
+        log::info!("Opmode status --- running: {}", Self::is_running().load(Ordering::SeqCst));
+        if let DirectProxy(proxy) = &self.hub_0.sdk_proxy {//clean up reactors in proxies
+            proxy.remove_interceptors();
+        }
+        if let Some(hub) = &self.hub_1 {
+            if let DirectProxy(proxy) = &hub.sdk_proxy {
+                proxy.remove_interceptors();
+            }
+        }
+        for i in &self.kill_signal_txs {
+            log::info!("killing... {:?}", i.send(()));//just swallow any disconnect errors
+        }
+        for i in &self.on_kill_handlers {
+            i.lock().unwrap().on_kill(&self);
+        }
+        reset_properties();
     }
     fn get_hub_1_receiver<'a>(&self, never: &'a Receiver<Packet>) -> &'a Receiver<Packet> {
         match self.hub_1 {
@@ -224,9 +285,13 @@ impl Robot {
                         Some(data)
                     }
                     Some(it) => {
+                        crate::threads::diagnostics::bulk_handler_dispatched();
                         for x in 0..self.hub_0_handlers.len() {
                             Self::catch_user_function(|| self.hub_0_handlers[x].lock().expect("failed to lock hub0 handler").update(&self, &it),
                                                       || format!("hub 0 handler {}", x), &self.telemetry);
+                            if !crate::RUNNING.load(Ordering::SeqCst) {
+                                break;
+                            }
                         }
                         None
                     }
@@ -249,9 +314,13 @@ impl Robot {
                         Some(data.unwrap())
                     }
                     Some(it) => {
+                        crate::threads::diagnostics::bulk_handler_dispatched();
                         for x in 0..self.hub_1_handlers.len() {
                             Self::catch_user_function(|| self.hub_1_handlers[x].lock().expect("failed to lock hub1 handler").update(&self, &it),
                                                       || format!("hub 1 handler {}", x), &self.telemetry);
+                            if !crate::RUNNING.load(Ordering::SeqCst) {
+                                break;
+                            }
                         }
                         None
                     }
@@ -302,7 +371,10 @@ impl Robot {
         write.insert((*state).as_any().type_id(), state);
     }
     pub fn send_state_update<T>(&self, s: T) where T: ThreadSafe {
-        self.state_updater.as_ref().unwrap().send(Box::new(s)).unwrap();
+        if self.state_updater.as_ref().is_none_or(|sender| sender.send(Box::new(s)).is_err()) {
+            log::error!("state update receiver disconnected; stopping OpMode");
+            crate::stop_after_transport_failure();
+        }
     }
     pub(crate) fn catch_user_function<F, R>(func: F, error_func: R, telemetry: &Telemetry) where F: FnOnce() -> () + UnwindSafe, R: FnOnce() -> String {
         let result = catch_unwind(func);
@@ -319,8 +391,7 @@ impl Robot {
                     log::error!("Caught unknown panic type");
                 }
                 telemetry.add_string("ERROR DURING FUNCTION (check logcat)", &err);
-                sleep(Duration::new(2, 0));//allow telemetry to be sent
-                panic!("ERROR DURING FUNCTION: {}", &err);
+                crate::stop_after_transport_failure();
             }
         }
     }
@@ -353,7 +424,8 @@ impl Robot {
     pub fn get_property(&self, key: &str) -> Option<String> {
         get_prop(key)
     }
-    pub fn get_properties(&self, key: &str) -> Vec<String> {
+    ///the names of all properties java has given us
+    pub fn get_properties(&self, _key: &str) -> Vec<String> {
         get_property_names()
     }
     pub fn check_property_names(&self, keys: &[&str]) -> bool {
@@ -406,7 +478,11 @@ impl MainThread {
     ///this both sets the local target and sends it over.
     pub fn put_target<T>(&mut self, target: T) where T: ThreadSafe{
         self.maybe_panic();
-        self.target_sender.send(target.clone_box()).unwrap();
+        if self.target_sender.send(target.clone_box()).is_err() {
+            log::error!("robot target receiver disconnected; stopping OpMode");
+            crate::stop_after_transport_failure();
+            return;
+        }
         log::trace!("mainthread storing typeid: {:?}", target.type_id());
         self.target.insert(target.type_id(), Box::new(target));
     }
@@ -434,7 +510,8 @@ impl MainThread {
     pub fn try_wait_for_next_status(&mut self, timeout: Duration) -> Option<TypeId> {
         let x = self.state_receiver.recv_timeout(timeout);
         if let Ok(x) = x {
-            let td = (*x).type_id();
+            //careful: (*x).type_id() would be the TypeId of `dyn ThreadSafe` itself. go through as_any for the real type
+            let td = x.as_any().type_id();
             self.state.insert(td, x.clone_box());
             self.process(x);
             Some(td)
@@ -552,4 +629,26 @@ pub trait ThreadSafe: Send + Sync + 'static {
 pub use unsafe_any;
 unsafe impl UnsafeAnyExt for dyn ThreadSafe {
 
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, PartialEq, Debug)]
+    struct Position(f64);
+    #[derive(Clone, PartialEq, Debug)]
+    struct Velocity(f64);
+
+    #[test]
+    fn statuses_are_stored_by_their_concrete_type() {
+        let (target_tx, _target_rx) = unbounded();
+        let (state_tx, state_rx) = unbounded::<Box<dyn ThreadSafe>>();
+        let mut main = MainThread::new(target_tx, state_rx, None, Telemetry::disconnected(), vec![]);
+        state_tx.send(Box::new(Position(1.0))).unwrap();
+        state_tx.send(Box::new(Velocity(2.0))).unwrap();
+        assert_eq!(main.try_wait_for_next_status(Duration::ZERO), Some(TypeId::of::<Position>()));
+        assert_eq!(main.try_wait_for_next_status(Duration::ZERO), Some(TypeId::of::<Velocity>()));
+        assert_eq!(main.get_status::<Position>(), Some(Position(1.0)));
+        assert_eq!(main.get_status::<Velocity>(), Some(Velocity(2.0)));
+    }
 }

@@ -90,7 +90,7 @@ impl JNICrossPinpointHandler {
         let (resend_tx, resend_rx) = unbounded();
         let (kill_tx, kill_rx) = unbounded();
         robot.add_kill_signal_sender(kill_tx);
-        spawn_java_thread(name, resend_tx, snapshot_rx, kill_rx);
+        spawn_java_thread(name, resend_tx, snapshot_rx, kill_rx, false);
         JNICrossPinpointHandler { snapshot_tx, resend_rx, sending: true, datas: 0, scheduled }
     }
 }
@@ -106,7 +106,7 @@ pub struct JNICrossOctoQuadHandler {
 impl I2CDeviceHandler<OctoQuadI2C, OctoQuadSnapshot, OctoQuadRegisters> for JNICrossOctoQuadHandler {
     fn handle(&mut self, _: &Robot, device: &mut Box<OctoQuadI2C>, data: &OctoQuadSnapshot) {
         if self.datas < 5 {
-            log::info!("got a pinpoint data! {}", self.datas)
+            log::info!("got an octoquad data! {}", self.datas)
         }
         handle_keep_sending(&self.resend_rx, &mut self.sending);
         if self.sending && !self.scheduled {
@@ -133,7 +133,7 @@ impl JNICrossOctoQuadHandler {
             robot.hub_0
         } else { robot.hub_1? };
 
-        log::info!("abt to get pinpoint bus id");
+        log::info!("abt to get octoquad bus id");
         let mut octoquad = if let Ok(bus_id) = robot.get_property("internalOctoquadBus")?.parse::<u8>() {
             //0 <= bus_id <= 4, I think
             //i2c addr is hardcoded
@@ -151,7 +151,7 @@ impl JNICrossOctoQuadHandler {
             orders.push(order);
             true
         } else {
-            log::info!("firing pinpoint!");
+            log::info!("firing octoquad!");
             octoquad.fire_bulk_read_request();
             false
         };
@@ -167,7 +167,7 @@ impl JNICrossOctoQuadHandler {
         let (resend_tx, resend_rx) = unbounded();
         let (kill_tx, kill_rx) = unbounded();
         robot.add_kill_signal_sender(kill_tx);
-        spawn_java_thread(name, resend_tx, snapshot_rx, kill_rx);
+        spawn_java_thread(name, resend_tx, snapshot_rx, kill_rx, false);
         Self { snapshot_tx, resend_rx, sending: true, datas: 0, scheduled }
     }
 }
@@ -189,9 +189,12 @@ impl BulkReadHandler for JNICrossBulkReadHandler {
         if self.sending && !self.scheduled {
             self.hub.send_bulk_read();
         }
-        if let Err(it) =  self.bulk_data_tx.send((*data).clone()) {
-            log::info!("snapshot tx null!!! ignoring... {}", it);
-            //self.sending = false;
+        match self.bulk_data_tx.send((*data).clone()) {
+            Ok(()) => crate::threads::diagnostics::bulk_callback_enqueued(),
+            Err(it) => {
+                log::info!("snapshot tx null!!! ignoring... {}", it);
+                //self.sending = false;
+            }
         }
         self.datas += 1;
     }
@@ -239,7 +242,7 @@ impl JNICrossBulkReadHandler {
         let (resend_tx, resend_rx) = unbounded();
         let (kill_tx, kill_rx) = unbounded();
         robot.add_kill_signal_sender(kill_tx);
-        spawn_java_thread(name, resend_tx, bulk_data_rx, kill_rx);
+        spawn_java_thread(name, resend_tx, bulk_data_rx, kill_rx, true);
         Self { bulk_data_tx, resend_rx, sending: true, datas: 0, hub, scheduled }
     }
 }
@@ -265,13 +268,13 @@ fn handle_keep_sending(resend_rx: &Receiver<bool>, sending: &mut bool) {
         }
     }
 }
-fn spawn_java_thread<T>(name: String, resend_tx: Sender<bool>, data_rx: Receiver<T>, kill_rx: Receiver<()>) where T: Into<Vec<u8>> + Send + Debug + 'static {
+fn spawn_java_thread<T>(name: String, resend_tx: Sender<bool>, data_rx: Receiver<T>, kill_rx: Receiver<()>, is_bulk_callback: bool) where T: Into<Vec<u8>> + Send + Debug + 'static {
     let _ = thread::spawn(move || {
         catch(move || {
             log::info!("spawning java talk thread... br");
             let vm = JAVA_VM.get().unwrap();
             log::info!("java br thread result: {:?}", vm.attach_current_thread(move |env: &mut Env| -> Result<(), Error> {
-                    java_thread(env, name, resend_tx, data_rx, kill_rx);
+                    java_thread(env, name, resend_tx, data_rx, kill_rx, is_bulk_callback);
                     log::info!("java br thread shutting down...");
                     Ok(())
                 }));
@@ -279,7 +282,7 @@ fn spawn_java_thread<T>(name: String, resend_tx: Sender<bool>, data_rx: Receiver
         }, "java closure thread");
     });
 }
-fn java_thread<T>(env: &mut Env, name: String, resend_tx: Sender<bool>, data_rx: Receiver<T>, kill_rx: Receiver<()>) where T: Into<Vec<u8>> + Send + Debug + 'static {
+fn java_thread<T>(env: &mut Env, name: String, resend_tx: Sender<bool>, data_rx: Receiver<T>, kill_rx: Receiver<()>, is_bulk_callback: bool) where T: Into<Vec<u8>> + Send + Debug + 'static {
     log::info!("running java thread!!!");
     let resend_tx = resend_tx;//force keep it? idk.
     let object: &JObject = BLAZEFTC_CLASS.get().unwrap().as_obj();
@@ -290,7 +293,8 @@ fn java_thread<T>(env: &mut Env, name: String, resend_tx: Sender<bool>, data_rx:
         .new_string(name)
         .expect("could not create java string - pinpoint jni");
 
-    let arr = env.byte_array_from_slice(&vec![0b0; 40])
+    //java has always been handed (at least) 40 bytes, so keep that, but grow for bigger data (e.g. octoquad)
+    let mut arr = env.byte_array_from_slice(&vec![0b0; 40])
         .expect("could not create java bytes - pinpoint jni");
     let mut running = true;
     while running {
@@ -304,9 +308,23 @@ fn java_thread<T>(env: &mut Env, name: String, resend_tx: Sender<bool>, data_rx:
                     while !data_rx.is_empty() {
                         msg = data_rx.recv();
                     }
-                    let msg: T = msg.unwrap();
+                    let msg: T = match msg {
+                        Ok(it) => it,
+                        Err(_) => {
+                            //the handler feeding us is gone (the robot shut down). this is a normal way to stop,
+                            //panicking here would go through catch() and take the hardware threads down with it
+                            log::info!("java thread data channel closed, stopping");
+                            break;
+                        }
+                    };
                     let in_bytes = msg.into();
                     let in_bytes: Vec<jbyte> = in_bytes.into_iter().map(|it| it as jbyte).collect();
+                    if in_bytes.len() > arr.len(env).expect("could not get java byte array length") {
+                        let bigger = env.byte_array_from_slice(&vec![0b0; in_bytes.len()])
+                            .expect("could not create java bytes - pinpoint jni");
+                        //this thread never pops its jni frame, so free local refs we're done with
+                        env.delete_local_ref(std::mem::replace(&mut arr, bigger));
+                    }
                     arr.set_region(env, 0, in_bytes.as_slice())
                         .expect("could not set region in pinpoint 0");
 
@@ -315,6 +333,9 @@ fn java_thread<T>(env: &mut Env, name: String, resend_tx: Sender<bool>, data_rx:
                             &[JValue::Object(&jstr), JValue::Object(&arr)])
                         .expect("call to sendBytes fail - pinpoint jni")
                         .l().expect("could not get obj from sendBytes - pinpoint jni");
+                    if is_bulk_callback {
+                        crate::threads::diagnostics::bulk_callback_completed();
+                    }
                     let output = JByteArray::cast_local(env, output)
                         .expect("could not get bytes - pinpoint jni");
                     let byte_len = output.len(env).expect("could not get byte len");

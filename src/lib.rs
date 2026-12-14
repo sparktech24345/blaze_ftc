@@ -1,4 +1,3 @@
-#![feature(associated_type_defaults)]
 
 pub mod serialization;
 pub mod threads;
@@ -10,8 +9,7 @@ pub extern crate jni;
 extern crate core;
 //pub extern crate self as blaze_ftc;
 
-use jni::sys::{jboolean, jbyte, jbyteArray, jdouble, jstring, va_list};
-use std::thread::sleep;
+use jni::sys::{jboolean, jbyte, jbyteArray, jdouble, jsize, jstring, va_list};
 
 /*fn unwrap<T>(x: Option<T>) -> T where T: Sized
 {
@@ -40,10 +38,79 @@ use std::time::{Duration, Instant};
 use crate::telemetry::telemetry::{set_allowed_to_send_dangerous_packets, Telemetry};
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
+pub(crate) fn stop_after_transport_failure() {
+    if RUNNING.swap(false, Ordering::SeqCst) {
+        if crate::control::robot::Robot::kill_channel().0.send(()).is_err() {
+            log::error!("could not notify robot loop after hardware transport failure");
+        }
+    }
+}
 
 static PROXY: OnceLock<Proxy> = OnceLock::new();
 static HUB_0: OnceLock<LynxHub> = OnceLock::new();
 static HUB_1: OnceLock<LynxHub> = OnceLock::new();
+enum ServoCommandRequest {
+    Single(&'static LynxHub, u8, f32),
+    Multiple(&'static LynxHub, [f64; 6]),
+}
+static SERVO_COMMAND_SENDER: OnceLock<Sender<ServoCommandRequest>> = OnceLock::new();
+
+fn initialize_servo_command_worker() {
+    SERVO_COMMAND_SENDER.get_or_init(|| {
+        let (sender, receiver) = unbounded::<ServoCommandRequest>();
+        std::thread::Builder::new()
+            .name("blaze-servo-commands".to_string())
+            .spawn(move || {
+                while let Ok(request) = receiver.recv() {
+                    if !RUNNING.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    //only the newest position of each servo matters. coalesce everything that queued up while we
+                    //were sending, otherwise a slow bus (RS485) builds an ever-growing backlog and servos lag further and further behind
+                    let mut pending: Vec<(&'static LynxHub, [f64; 6])> = vec![];
+                    for request in std::iter::once(request).chain(receiver.try_iter()) {
+                        let (hub, positions) = match request {
+                            ServoCommandRequest::Single(hub, port, position) => {
+                                if port as usize >= 6 || !position.is_finite() {
+                                    log::error!("cannot set servo {} to position {}", port, position);
+                                    continue;
+                                }
+                                let mut positions = [f64::NAN; 6];
+                                positions[port as usize] = position as f64;
+                                (hub, positions)
+                            }
+                            ServoCommandRequest::Multiple(hub, positions) => (hub, positions),
+                        };
+                        let entry = match pending.iter().position(|(it, _)| std::ptr::eq(*it, hub)) {
+                            Some(i) => &mut pending[i].1,
+                            None => {
+                                pending.push((hub, [f64::NAN; 6]));
+                                &mut pending.last_mut().unwrap().1
+                            }
+                        };
+                        //NaN means "leave this servo alone", same as for send_servo_commands
+                        for (old, new) in entry.iter_mut().zip(positions) {
+                            if new.is_finite() {
+                                *old = new;
+                            }
+                        }
+                    }
+                    for (hub, positions) in pending {
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            hub.send_servo_commands(positions);
+                        }))
+                        .is_err()
+                        {
+                            log::error!("servo command worker panicked while sending a command");
+                        }
+                    }
+                }
+            })
+            .expect("failed to start servo command worker");
+        sender
+    });
+}
+
 fn log_fd_info(fd: &RawFd) -> std::io::Result<Option<String>> {
     // ---- Origin / source file ----
     // /proc/self/fd/<fd> symlink points to the actual file/device
@@ -78,6 +145,7 @@ fn call_close_object(env: &mut Env) {
 //dev.anygeneric.blazeftc
 pub static JAVA_VM: OnceLock<JavaVM> = OnceLock::new();
 fn setup_port(port: impl AsRef<Path>) -> (Sender<Packets>, Receiver<Packet>, Proxy) {
+    crate::threads::diagnostics::start();
     let mut port = SerialPort::open(port, |mut settings: Settings| {
         settings.set_raw();
         settings.set_stop_bits(StopBits::One);
@@ -103,6 +171,7 @@ fn setup_port(port: impl AsRef<Path>) -> (Sender<Packets>, Receiver<Packet>, Pro
     Proxy::new(write_tx, read_rx, &RUNNING, 0)
 }
 fn setup_usb_port() -> (Sender<Packets>, Receiver<Packet>, Proxy) {
+    crate::threads::diagnostics::start();
     let write_tx = start_usb_write_thread();
     let read_rx = start_usb_read_thread();
     Proxy::new(write_tx, read_rx, &RUNNING, 1)
@@ -153,6 +222,7 @@ fn initializeMostHw(env: &mut Env, telemetry: JObject) -> Result<(), jni::errors
             log::info!("485SET EXPANSION HUB: {:?}", HUB_1.get());
         }
     } else { log::info!("No expansion hub."); }
+    initialize_servo_command_worker();
     Ok(())
 }
 fn initializeUsbExhub(it: &(HubLocation, i32)) {
@@ -171,20 +241,22 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_initialize(
 ) {
     log::info!("Hello from RUST!");
     env.with_env(|env| -> Result<_, jni::errors::Error> {
-        match JAVA_VM.get() {
-            None => {
-                log::info!("uninitialized! grabbing hardware...");
-            }
-            Some(_) => {
-                if isOnUsb && let Some(config) = EX_HUB_MODULE_INIT_DATA.get() && HUB_1.get().is_none() {
-                    initializeUsbExhub(config);
-                } else {
-                    log::info!("Already initialized! --- skipping...");
+        catch_or(|| {
+            match JAVA_VM.get() {
+                None => {
+                    log::info!("uninitialized! grabbing hardware...");
                 }
-                return Ok(());
+                Some(_) => {
+                    if isOnUsb && let Some(config) = EX_HUB_MODULE_INIT_DATA.get() && HUB_1.get().is_none() {
+                        initializeUsbExhub(config);
+                    } else {
+                        log::info!("Already initialized! --- skipping...");
+                    }
+                    return Ok(());
+                }
             }
-        }
-        initializeMostHw(env, telemetry)
+            initializeMostHw(env, telemetry)
+        }, "initialize hardware", || Ok(()))
     }).resolve::<ThrowRuntimeExAndDefault>();
 }
 
@@ -208,12 +280,15 @@ static TELEMETRY: OnceLock<Telemetry> = OnceLock::new();
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_run(
-    _env: EnvUnowned,
+    mut env: EnvUnowned,
     _class: JClass,
     to_run: jint
 ) {
-    catch(|| {
+    //with_env turns panics into java exceptions. a panic unwinding out of an extern "system" fn aborts the whole app
+    env.with_env(|_| -> Result<_, jni::errors::Error> { catch_or(|| {
         set_allowed_to_send_dangerous_packets(true);
+        //the previous opmode (or the SDK resetting hardware after it) may have changed motor powers behind our back
+        [&HUB_0, &HUB_1].into_iter().filter_map(|hub| hub.get()).for_each(|hub| hub.invalidate_motor_cache());
         let hub_0 = HUB_0.get().expect("no packet receiver");
         let hub_1 = HUB_1.get();//may not exist, don't expect it
         let gp_channels = GAMEPAD_CHANNELS.get().expect("failed to unwrap gamepad channels");
@@ -225,7 +300,7 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_run(
             log::info!("hub_1 id: {:?}", h1.module);
         }
         function(hub_0, hub_1, &gp_channels.1, telemetry, to_run);
-    }, "setup robot");
+    }, "setup robot", || ()); Ok(()) }).resolve::<ThrowRuntimeExAndDefault>();
 }
 type InitFunction = fn(&'static LynxHub, Option<&'static LynxHub>,
                        &'static Receiver<(Vec<u8>, Vec<u8>)>, &'static Telemetry, i32) -> ();
@@ -254,8 +329,9 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_informOfModule(
         if fd.is_null() {
             if EX_HUB_MODULE_INIT_DATA.get().is_none() {
                 log::info!("putting data in ex hub init - USB");
-                EX_HUB_MODULE_INIT_DATA.set((HubLocation::Usb, module as i32))
-                    .expect("could not set expansion hub init data");
+                if EX_HUB_MODULE_INIT_DATA.set((HubLocation::Usb, module as i32)).is_err() {
+                    log::info!("expansion hub initialization data was already set");
+                }
             } else {
                 log::info!("data already in ex hub!")
             }
@@ -263,24 +339,34 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_informOfModule(
         }
 
         let fd_int = env
-            .call_method(fd, jni_str!("getInt$"), jni_sig!("()I"), &[])
-            .expect("could not call getInt")
-            .i()
-            .expect("could not convert to jint!");
+            .call_method(fd, jni_str!("getInt$"), jni_sig!("()I"), &[])?
+            .i()?;
         let read_fd = fd_int as RawFd;
 
-        let path = log_fd_info(&read_fd).expect("could not get fd info!").expect("could not get inner fd info!");
+        let path = match log_fd_info(&read_fd) {
+            Ok(Some(path)) => path,
+            Ok(None) => {
+                log::error!("could not resolve file descriptor {} to a device path", read_fd);
+                return Ok(());
+            }
+            Err(error) => {
+                log::error!("could not inspect file descriptor {}: {}", read_fd, error);
+                return Ok(());
+            }
+        };
 
         println!("module path: {}", path);
 
         if CTRL_HUB_MODULE_INIT_DATA.get().is_none() {
             log::info!("putting data in ctrl hub init");
-            CTRL_HUB_MODULE_INIT_DATA.set((path, module as i32))
-                .expect("could not set ctrl hub init data");
+            if CTRL_HUB_MODULE_INIT_DATA.set((path, module as i32)).is_err() {
+                log::info!("control hub initialization data was already set");
+            }
         } else if EX_HUB_MODULE_INIT_DATA.get().is_none() {
             log::info!("putting data in ex hub init");
-            EX_HUB_MODULE_INIT_DATA.set((HubLocation::RS485, module as i32))
-                .expect("could not set expansion hub init data");
+            if EX_HUB_MODULE_INIT_DATA.set((HubLocation::RS485, module as i32)).is_err() {
+                log::info!("expansion hub initialization data was already set");
+            }
         } else {
             log::info!("we have already been informed of module!")
         }
@@ -296,7 +382,7 @@ fn get_servo_hubs_init_data() -> MutexGuard<'static, Vec<(ServoModule, ServoModu
 }
 ///get the lynx hub parent id of the servo module if one exists
 pub fn get_servo_module_parent(smodule: ServoModule) -> Option<ServoModuleParent> {
-    SERVO_HUBS.get().expect("no servo modules, somehow").iter()
+    SERVO_HUBS.get()?.iter()
         .find(|(module, parent)| *module == smodule)
         .map(|(_, p)| *p)
 }
@@ -307,44 +393,52 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_informOfServoHub(
     module: jint,
     parent: jint) {
     env.with_env(|env| -> Result<_, jni::errors::Error> {
-        log::info!(
-            "informed of servo hub {}!",
-            module as u8
-        );
-        get_servo_hubs_init_data()
-            .push((module as u8, parent as u8));
-        Ok(())
+        catch_or(|| {
+            log::info!("informed of servo hub {}!", module as u8);
+            get_servo_hubs_init_data().push((module as u8, parent as u8));
+            Ok(())
+        }, "inform of servo hub", || Ok(()))
     }).resolve::<ThrowRuntimeExAndDefault>();
 }
 
-pub(crate) fn catch<F, R>(func: F, name: &str) -> R where F: FnOnce() -> R + UnwindSafe {
+pub(crate) fn catch<F>(func: F, name: &str) where F: FnOnce() + UnwindSafe {
     let result = catch_unwind(func);
     match result {
-        Ok(it) => {it}
+        Ok(()) => {}
         Err(it) => {
             log::error!("error while {}!", name);
-            log::info!("error while {}!", name);
             if let Some(s) = it.downcast_ref::<&str>() {
                 log::error!("Caught panic: {}", s);
-                log::info!("Caught panic: {}", s)
             } else if let Some(s) = it.downcast_ref::<String>() {
                 log::error!("Caught panic: {}", s);
-                log::info!("Caught panic: {}", s);
             } else {
                 log::error!("Caught unknown panic type");
-                log::info!("Caught unknown panic type");
             }
 
-            // Capture a backtrace
-            let bt = Backtrace::capture();
-            log::error!("Backtrace:\n{:?}", bt);
-            log::info!("Backtrace:\n{:?}", bt);
-
-            RUNNING.store(false, Ordering::SeqCst);//uhh just kill it idk
-
-            sleep(Duration::from_secs(2));
-
-            panic!("Failure while: {}", name);
+            log::error!("Backtrace:\n{:?}", Backtrace::force_capture());
+            stop_after_transport_failure();
+        }
+    }
+}
+fn catch_or<F, R, D>(func: F, name: &str, fallback: D) -> R
+where
+    F: FnOnce() -> R,
+    D: FnOnce() -> R,
+{
+    match catch_unwind(std::panic::AssertUnwindSafe(func)) {
+        Ok(value) => value,
+        Err(payload) => {
+            log::error!("panic in JNI callback '{}'; stopping robot safely", name);
+            if let Some(message) = payload.downcast_ref::<&str>() {
+                log::error!("Caught panic: {}", message);
+            } else if let Some(message) = payload.downcast_ref::<String>() {
+                log::error!("Caught panic: {}", message);
+            } else {
+                log::error!("Caught unknown panic type");
+            }
+            log::error!("Backtrace:\n{:?}", Backtrace::force_capture());
+            stop_after_transport_failure();
+            fallback()
         }
     }
 }
@@ -356,7 +450,7 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_write(
     _connection_number: jint//we *should* be able to just use the packet's id, but I'm keeping this just in case
 ) {
     env.with_env(|env| -> Result<_, jni::errors::Error> {
-        catch(|| {
+        catch_or(|| {
             log::trace!("writing...");
             let bytes: Vec<u8> = env.convert_byte_array(buffer).unwrap();
             log::trace!("Received data from java! (len={})", bytes.len());
@@ -368,21 +462,23 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_write(
                 } else {it.dest_module_addr};
                 let hub_0 = HUB_0.get().expect("HUB 0 unset!");
                 if dest == hub_0.module.module_addr {
-                    hub_0.send_from_sdk(it, None);
-                    log::trace!("sent bytes to proxy!");
+                    if hub_0.send_from_sdk(it, None) {
+                        log::trace!("sent bytes to proxy!");
+                    }
                     return Ok(());
                 }
                 if let Some(hub_1) = HUB_1.get() {
                     if dest == hub_1.module.module_addr {
-                        hub_1.send_from_sdk(it, None);
-                        log::trace!("sent bytes to proxy!");
+                        if hub_1.send_from_sdk(it, None) {
+                            log::trace!("sent bytes to proxy!");
+                        }
                         return Ok(());
                     }
                 }
                 log::info!("got packet {:?} for unknown destination! h0:{:?}, h1:{:?}", it, hub_0, HUB_1.get());
             } else {log::info!("could not deserialize packet from java!");}
             Ok(())
-        }, "write function")
+        }, "write function", || Ok(()))
     }).resolve::<ThrowRuntimeExAndDefault>();
 }
 #[unsafe(no_mangle)]
@@ -393,10 +489,19 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_gamepad(
     gp2: JByteArray,
 ) {
     env.with_env(|env| -> Result<_, jni::errors::Error> {
-        let bytes0 = env.convert_byte_array(gp1).unwrap();
-        let bytes1 = env.convert_byte_array(gp2).unwrap();//thanks @AS1624
-        let channel = GAMEPAD_CHANNELS.get().unwrap();
-        channel.0.send((bytes0, bytes1)).unwrap();
+        if !RUNNING.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let bytes0 = env.convert_byte_array(gp1)?;
+        let bytes1 = env.convert_byte_array(gp2)?;//thanks @AS1624
+        let Some(channel) = GAMEPAD_CHANNELS.get() else {
+            log::error!("gamepad update received before Blaze was initialized");
+            return Ok(());
+        };
+        if channel.0.send((bytes0, bytes1)).is_err() {
+            log::error!("gamepad channel disconnected");
+            stop_after_transport_failure();
+        }
         Ok(())
     }).resolve::<ThrowRuntimeExAndDefault>();
 }
@@ -443,20 +548,28 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_sendProperty(
     value: JString
 ) {
     env.with_env(|env| -> Result<_, jni::errors::Error> {
-        let key = key.try_to_string(&env)?;
-        let value = value.try_to_string(&env)?;
-        log::info!("got new property! {}, {}", key, value);
-        put_prop(key.clone(), value.clone());
-        get_property_channels().0.send((key, value)).expect("could not send property");
-        Ok(())
+        catch_or(|| {
+            let key = key.try_to_string(&env)?;
+            let value = value.try_to_string(&env)?;
+            log::info!("got new property! {}, {}", key, value);
+            put_prop(key.clone(), value.clone());
+            if get_property_channels().0.send((key, value)).is_err() {
+                log::error!("property handler channel disconnected");
+                stop_after_transport_failure();
+            }
+            Ok(())
+        }, "send property", || Ok(()))
     }).resolve::<ThrowRuntimeExAndDefault>();
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_setMotorPower(
-    _env: EnvUnowned, _class: JClass, module: jint, port: jint, power: jdouble
+    mut env: EnvUnowned, _class: JClass, module: jint, port: jint, power: jdouble
 ) {
-    catch(|| {
+    env.with_env(|_| -> Result<_, jni::errors::Error> { catch_or(|| {
+        if !RUNNING.load(Ordering::SeqCst) {
+            return;
+        }
         [&HUB_0, &HUB_1].into_iter().for_each(move |it| {
             if let Some(it) = it.get() {
                 if it.module.module_addr == module as u8 {
@@ -465,21 +578,87 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_setMotorPower(
             }
         });
         //log::info!("No module found! m{} p{} pow{}", module, port, power)
-    }, "set motor power from java");
+    }, "set motor power from java", || ()); Ok(()) }).resolve::<ThrowRuntimeExAndDefault>();
 }
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_setMotorPowers(
-    _env: EnvUnowned, _class: JClass, module: jint, power0: jdouble, power1: jdouble, power2: jdouble, power3: jdouble
+    mut env: EnvUnowned, _class: JClass, module: jint, power0: jdouble, power1: jdouble, power2: jdouble, power3: jdouble
 ) {
-    catch(|| {
-        if module == 0 {
-            HUB_0.get().unwrap().send_motor_commands([power0, power1, power2, power3])
-        } else {
-            HUB_1.get().unwrap().send_motor_commands([power0, power1, power2, power3])
+    env.with_env(|_| -> Result<_, jni::errors::Error> { catch_or(|| {
+        if !RUNNING.load(Ordering::SeqCst) {
+            return;
         }
-        //log::info!("No module found! m{} p{} pow{}", module, port, power)
-    }, "set motor powers from java");
+        let hub = [&HUB_0, &HUB_1]
+            .into_iter()
+            .filter_map(|hub| hub.get())
+            .find(|hub| hub.module.module_addr == module as u8);
+        let Some(hub) = hub else {
+            log::error!("cannot set motor powers: no initialized hub with module address {}", module);
+            return;
+        };
+        if hub.send_motor_commands([power0, power1, power2, power3]).is_none() {
+            log::error!("could not send motor powers to module {}", module);
+        }
+    }, "set motor powers from java", || ()); Ok(()) }).resolve::<ThrowRuntimeExAndDefault>();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_ro_sparktech24345_logicore_blaze_SparkBlazeFTC_setServoPower(
+    mut env: EnvUnowned, _class: JClass, module: jint,
+    port: jint, position: jdouble
+) {
+    env.with_env(|_| -> Result<_, jni::errors::Error> { catch_or(|| {
+        if !RUNNING.load(Ordering::SeqCst) {
+            return;
+        }
+        let hub = [&HUB_0, &HUB_1]
+            .into_iter()
+            .filter_map(|hub| hub.get())
+            .find(|hub| hub.module.module_addr == module as u8);
+        let Some(hub) = hub else {
+            log::error!("cannot set servo power: no initialized hub with module address {}", module);
+            return;
+        };
+        log::trace!("queueing servo position {} to port {} on module {}", position, port, module);
+        let Some(sender) = SERVO_COMMAND_SENDER.get() else {
+            log::error!("cannot set servo power: servo command worker is not initialized");
+            return;
+        };
+        if sender.send(ServoCommandRequest::Single(hub, port as u8, position as f32)).is_err() {
+            log::error!("cannot set servo power: servo command worker has stopped");
+        }
+    }, "set servo power from java", || ()); Ok(()) }).resolve::<ThrowRuntimeExAndDefault>();
+}
+
+#[unsafe(no_mangle)] // ro.sparktech24345.logicore.blaze
+pub extern "system" fn Java_ro_sparktech24345_logicore_blaze_SparkBlazeFTC_setServoPowers(
+    mut env: EnvUnowned, _class: JClass, module: jint,
+    position0: jdouble, position1: jdouble, position2: jdouble,
+    position3: jdouble, position4: jdouble, position5: jdouble
+) {
+    env.with_env(|_| -> Result<_, jni::errors::Error> { catch_or(|| {
+        if !RUNNING.load(Ordering::SeqCst) {
+            return;
+        }
+        let positions = [position0, position1, position2, position3, position4, position5];
+        let hub = [&HUB_0, &HUB_1]
+            .into_iter()
+            .filter_map(|hub| hub.get())
+            .find(|hub| hub.module.module_addr == module as u8);
+        let Some(hub) = hub else {
+            log::error!("cannot set servo powers: no initialized hub with module address {}", module);
+            return;
+        };
+        log::trace!("sending servo positions {:?} to module {}", positions, module);
+        let Some(sender) = SERVO_COMMAND_SENDER.get() else {
+            log::error!("cannot set servo powers: servo command worker is not initialized");
+            return;
+        };
+        if sender.send(ServoCommandRequest::Multiple(hub, positions)).is_err() {
+            log::error!("cannot set servo powers: servo command worker has stopped");
+        }
+    }, "set servo powers from java", || ()); Ok(()) }).resolve::<ThrowRuntimeExAndDefault>();
 }
 
 #[unsafe(no_mangle)]
@@ -492,36 +671,65 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_read(
     connection_number: jint
 ) -> jint {
     env.with_env(|env| -> Result<jint, jni::errors::Error> {
-        log::trace!("ftc: waiting for data... cn{}, len{}, off{}", connection_number, len, off);
-        let hub = match HUB_1.get() {
-            None => {HUB_0.get().unwrap()}
-            Some(it) => {
-                if it.module.module_addr == connection_number as u8 {//will "as u8" work? stay tuned for more stupid java nonsense!
-                    it
-                } else { HUB_0.get().unwrap() }
+        catch_or(|| {
+            if off < 0 || len < 0 {
+                log::error!("FTC read received invalid range off={} len={}", off, len);
+                return Ok(-1);
             }
-        };
-        let temp: Vec<u8> = hub.read_for_sdk(len);
-        let tmp = temp.len();
-        log::trace!("Hello from rust! giving ftc {} bytes", tmp);
+            if len == 0 {
+                return Ok(0);
+            }
+            if !RUNNING.load(Ordering::SeqCst) {
+                return Ok(-1);
+            }
+            log::trace!("ftc: waiting for data... cn{}, len{}, off{}", connection_number, len, off);
+            let hub_0 = match HUB_0.get() {
+                Some(hub) => hub,
+                None => {
+                    log::error!("FTC read requested before hub initialization");
+                    return Ok(-1);
+                }
+            };
+            let hub = match HUB_1.get() {
+                None => hub_0,
+                Some(it) => {
+                    if it.module.module_addr == connection_number as u8 {
+                        it
+                    } else { hub_0 }
+                }
+            };
+            let temp: Vec<u8> = hub.read_for_sdk(len);
+            let tmp = temp.len().min(len as usize);
+            log::trace!("Hello from rust! giving ftc {} bytes", tmp);
 
-        if tmp > 0 {
-            let data = &temp[..tmp];
-            log::trace!("-EVADEBUG- read bytes to java: {:?}", data);
-            buffer.set_region(env, 0, &data.into_iter().map(|x| *x as i8).collect::<Vec<jbyte>>())?;
-        }
+            if tmp > 0 {
+                let data = &temp[..tmp];
+                log::trace!("-EVADEBUG- read bytes to java: {:?}", data);
+                buffer.set_region(env, off as jsize, &data.iter().map(|x| *x as i8).collect::<Vec<jbyte>>())?;
+            } else if !RUNNING.load(Ordering::SeqCst) {
+                return Ok(-1);
+            }
 
-        Ok(tmp as jint)
+            Ok(tmp as jint)
+        }, "read from FTC", || Ok(-1))
     }).resolve::<ThrowRuntimeExAndDefault>()
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_close(_env: EnvUnowned, _class: JClass) {
-    log::info!("trying to stop...");
-    set_allowed_to_send_dangerous_packets(false);
-    KILL_CHANNEL.get().expect("could not access kill channel???")
-        .0.send(()).expect("could not send kill message???");
-    log::info!("sent stop command");
+pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_close(mut env: EnvUnowned, _class: JClass) {
+    env.with_env(|_| -> Result<_, jni::errors::Error> {
+        catch_or(|| {
+            log::info!("trying to stop...");
+            set_allowed_to_send_dangerous_packets(false);
+            [&HUB_0, &HUB_1].into_iter().filter_map(|hub| hub.get()).for_each(|hub| hub.invalidate_motor_cache());
+            if Robot::kill_channel().0.send(()).is_err() {
+                log::error!("could not send OpMode stop signal");
+                Robot::is_running().store(false, Ordering::SeqCst);
+            }
+            log::info!("sent stop command");
+            Ok(())
+        }, "close", || Ok(()))
+    }).resolve::<ThrowRuntimeExAndDefault>();
 }
 
 use crate::serialization::command_utils::Module;
@@ -565,29 +773,54 @@ impl ElapsedTimer {
 use num_traits::{Num, FromPrimitive};
 use termios::{cfmakeraw, tcsetattr, Termios, IXANY, IXOFF, IXON, OPOST, TCSANOW, VMIN, VTIME};
 use crate::control::hardware::{LynxHub, UnderlyingHw};
-use crate::control::robot::{IS_RUNNING, KILL_CHANNEL};
+use crate::control::robot::{Robot, IS_RUNNING};
 use crate::threads::usb_handler::{start_usb_read_thread, start_usb_write_thread};
 
 pub struct MovingAverage<T> where T: Num + FromPrimitive + Copy {
     data: Vec<T>,
     total: T,
-    index: usize
+    index: usize,
+    ///how many slots hold real samples. until the window fills up, the empty slots must not drag the average down
+    filled: usize
 }
 impl<T> MovingAverage<T> where T: Num + FromPrimitive + Copy {
     pub fn new(size: usize) -> MovingAverage<T> {
         if size == 0 {
             panic!("moving average size cannot be zero!");
         }
-        MovingAverage {data: vec![T::zero(); size], total: T::zero(), index: 0}
+        MovingAverage {data: vec![T::zero(); size], total: T::zero(), index: 0, filled: 0}
     }
+    ///zero until the first update
     pub fn avg(&self) -> T {
-        self.total / T::from_usize(self.data.len()).expect("cannot convert number from usize")
+        if self.filled == 0 {
+            return T::zero();
+        }
+        self.total / T::from_usize(self.filled).expect("cannot convert number from usize")
     }
     pub fn update(&mut self, new: T) {
         self.total = self.total - self.data[self.index];
         self.total = self.total + new;
         self.data[self.index] = new;
+        self.filled = (self.filled + 1).min(self.data.len());
 
         self.index = (self.index + 1) % self.data.len()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moving_average_ignores_empty_slots() {
+        let mut avg = MovingAverage::<u32>::new(4);
+        assert_eq!(avg.avg(), 0);
+        avg.update(10);
+        assert_eq!(avg.avg(), 10);
+        avg.update(20);
+        assert_eq!(avg.avg(), 15);
+        for _ in 0..4 {
+            avg.update(8);
+        }
+        assert_eq!(avg.avg(), 8);
     }
 }
