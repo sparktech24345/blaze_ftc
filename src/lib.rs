@@ -32,7 +32,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::panic;
 use std::panic::{catch_unwind, UnwindSafe};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use crate::telemetry::telemetry::{set_allowed_to_send_dangerous_packets, Telemetry};
@@ -420,35 +420,47 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_informOfServoHub(
 
 ///for the bodies of hardware threads: if one panics the thread is gone, so the hardware link is too
 pub(crate) fn catch<F>(func: F, name: &str) where F: FnOnce() + UnwindSafe {
-    if catch_and_log(func, name) {
+    if let Err(payload) = catch_unwind(func) {
+        log_panic(name, payload.as_ref());
         stop_after_transport_failure();
     }
 }
-///for threads that only serve the current opmode (java callbacks, telemetry, packet scheduling)
+///for threads that only serve the current opmode (java callbacks, telemetry, packet scheduling). a panic is
+///logged and nothing else happens: stopping blaze mid-teleop is worse than losing one of these helpers
 pub(crate) fn catch_opmode<F>(func: F, name: &str) where F: FnOnce() + UnwindSafe {
-    if catch_and_log(func, name) {
-        stop_opmode(name);
+    if let Err(payload) = catch_unwind(func) {
+        log_panic(name, payload.as_ref());
     }
 }
-///returns true if func panicked
-fn catch_and_log<F>(func: F, name: &str) -> bool where F: FnOnce() + UnwindSafe {
-    match catch_unwind(func) {
-        Ok(()) => false,
-        Err(it) => {
-            log::error!("error while {}!", name);
-            if let Some(s) = it.downcast_ref::<&str>() {
-                log::error!("Caught panic: {}", s);
-            } else if let Some(s) = it.downcast_ref::<String>() {
-                log::error!("Caught panic: {}", s);
-            } else {
-                log::error!("Caught unknown panic type");
-            }
-
-            log::error!("Backtrace:\n{:?}", Backtrace::force_capture());
-            true
-        }
-    }
+static LAST_PANIC_LOG_MS: AtomicU64 = AtomicU64::new(0);
+static SUPPRESSED_PANIC_LOGS: AtomicU64 = AtomicU64::new(0);
+fn millis_since_start() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
+///logs a caught panic. something that panics on every call (a jni function runs hundreds of times a second)
+///must not flood logcat or spend the teleop's time capturing backtraces, so at most one report per second
+pub(crate) fn log_panic(name: &str, payload: &(dyn std::any::Any + Send)) {
+    let now = millis_since_start();
+    let last = LAST_PANIC_LOG_MS.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < 1000 {
+        SUPPRESSED_PANIC_LOGS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    LAST_PANIC_LOG_MS.store(now.max(1), Ordering::Relaxed);
+    let suppressed = SUPPRESSED_PANIC_LOGS.swap(0, Ordering::Relaxed);
+    let message = if let Some(s) = payload.downcast_ref::<&str>() {
+        *s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "unknown panic type"
+    };
+    log::error!("caught panic in {}: {} ({} more panics in the last second were not logged)", name, message, suppressed);
+    log::error!("Backtrace:\n{:?}", Backtrace::force_capture());
+}
+///for jni entry points: a panic must never unwind into java (that aborts the app), and must not stop the
+///teleop either. log it and return the fallback value
 fn catch_or<F, R, D>(func: F, name: &str, fallback: D) -> R
 where
     F: FnOnce() -> R,
@@ -457,16 +469,7 @@ where
     match catch_unwind(std::panic::AssertUnwindSafe(func)) {
         Ok(value) => value,
         Err(payload) => {
-            log::error!("panic in JNI callback '{}'; stopping robot safely", name);
-            if let Some(message) = payload.downcast_ref::<&str>() {
-                log::error!("Caught panic: {}", message);
-            } else if let Some(message) = payload.downcast_ref::<String>() {
-                log::error!("Caught panic: {}", message);
-            } else {
-                log::error!("Caught unknown panic type");
-            }
-            log::error!("Backtrace:\n{:?}", Backtrace::force_capture());
-            stop_opmode(name);
+            log_panic(name, payload.as_ref());
             fallback()
         }
     }
@@ -529,7 +532,7 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_gamepad(
         };
         if channel.0.send((bytes0, bytes1)).is_err() {
             log::error!("gamepad channel disconnected");
-            stop_opmode("gamepad channel disconnected");
+            //static channel, both ends live forever: nothing to recover
         }
         Ok(())
     }).resolve::<ThrowRuntimeExAndDefault>();
@@ -584,7 +587,7 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_sendProperty(
             put_prop(key.clone(), value.clone());
             if get_property_channels().0.send((key, value)).is_err() {
                 log::error!("property handler channel disconnected");
-                stop_opmode("property channel disconnected");
+                //static channel, both ends live forever: nothing to recover
             }
             Ok(())
         }, "send property", || Ok(()))

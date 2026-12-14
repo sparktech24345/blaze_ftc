@@ -9,7 +9,7 @@ use jni::{jni_sig, jni_str, Env, JValue};
 use std::{str, thread};
 use std::fmt::Debug;
 use std::pin::pin;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use jni::sys::{jbyte, jsize};
 use crate::control::hardware::LynxHub;
 use crate::serialization::command_data::CommandData;
@@ -179,13 +179,21 @@ pub struct JNICrossBulkReadHandler {
     datas: usize,
     hub: &'static LynxHub,
     scheduled: bool,
+    ///last time a response arrived, or we (re)started the request chain
+    last_activity: Instant,
+    restarts: usize,
 }
+///each bulk read response triggers the next request, so one lost response (checksum error, usb resync) would
+///end the chain and freeze that hub's data for the rest of the opmode. a response normally takes ~2 ms, so after
+///this long without one, assume it was lost and send a new request
+const BULK_READ_LOST_AFTER: Duration = Duration::from_millis(100);
 impl BulkReadHandler for JNICrossBulkReadHandler {
     fn update(&mut self, robot: &Robot, data: &LynxGetBulkDataResponseData) {
         if self.datas < 5 {
             log::info!("got a br data! {}", self.datas)
         }
         handle_keep_sending(&self.resend_rx, &mut self.sending);
+        self.last_activity = Instant::now();
         if self.sending && !self.scheduled {
             self.hub.send_bulk_read();
         }
@@ -197,6 +205,19 @@ impl BulkReadHandler for JNICrossBulkReadHandler {
             }
         }
         self.datas += 1;
+    }
+    fn on_tick(&mut self, _robot: &Robot) {
+        handle_keep_sending(&self.resend_rx, &mut self.sending);
+        if !self.sending || self.scheduled || self.last_activity.elapsed() < BULK_READ_LOST_AFTER {
+            return;
+        }
+        self.restarts += 1;
+        if self.restarts <= 5 || self.restarts % 100 == 0 {
+            log::info!("no bulk read response from hub {} for {:?}, sending a new request (restart #{})",
+                self.hub.module.module_addr, self.last_activity.elapsed(), self.restarts);
+        }
+        self.last_activity = Instant::now();
+        self.hub.send_bulk_read();
     }
 }
 impl JNICrossBulkReadHandler {
@@ -243,7 +264,7 @@ impl JNICrossBulkReadHandler {
         let (kill_tx, kill_rx) = unbounded();
         robot.add_kill_signal_sender(kill_tx);
         spawn_java_thread(name, resend_tx, bulk_data_rx, kill_rx, true);
-        Self { bulk_data_tx, resend_rx, sending: true, datas: 0, hub, scheduled }
+        Self { bulk_data_tx, resend_rx, sending: true, datas: 0, hub, scheduled, last_activity: Instant::now(), restarts: 0 }
     }
 }
 fn handle_keep_sending(resend_rx: &Receiver<bool>, sending: &mut bool) {
@@ -289,6 +310,8 @@ fn java_thread<T>(env: &mut Env, name: String, resend_tx: Sender<bool>, data_rx:
     let class_loader = get_class_loader(env, object);
     let blazeftc_class = load_class(env, &class_loader, "dev.anygeneric.blazeftc.BlazeFTC");
 
+    let name_for_log = name.clone();
+    let mut failures: usize = 0;
     let jstr: JString = env
         .new_string(name)
         .expect("could not create java string - pinpoint jni");
@@ -317,38 +340,61 @@ fn java_thread<T>(env: &mut Env, name: String, resend_tx: Sender<bool>, data_rx:
                             break;
                         }
                     };
-                    let in_bytes = msg.into();
-                    let in_bytes: Vec<jbyte> = in_bytes.into_iter().map(|it| it as jbyte).collect();
-                    if in_bytes.len() > arr.len(env).expect("could not get java byte array length") {
-                        let bigger = env.byte_array_from_slice(&vec![0b0; in_bytes.len()])
-                            .expect("could not create java bytes - pinpoint jni");
-                        //this thread never pops its jni frame, so free local refs we're done with
-                        env.delete_local_ref(std::mem::replace(&mut arr, bigger));
-                    }
-                    arr.set_region(env, 0, in_bytes.as_slice())
-                        .expect("could not set region in pinpoint 0");
-
-                    let output = env.call_static_method(&blazeftc_class, jni_str!("sendBytes"),
-                            jni_sig!("(Ljava/lang/String;[B)[B"),
-                            &[JValue::Object(&jstr), JValue::Object(&arr)])
-                        .expect("call to sendBytes fail - pinpoint jni")
-                        .l().expect("could not get obj from sendBytes - pinpoint jni");
-                    if is_bulk_callback {
-                    }
-                    let output = JByteArray::cast_local(env, output)
-                        .expect("could not get bytes - pinpoint jni");
-                    let byte_len = output.len(env).expect("could not get byte len");
-                    let mut bytes = vec![0b0 as jbyte; byte_len];
-                    output.get_region(env, 0, bytes.as_mut_slice()).expect("could not get region");
-                    env.delete_local_ref(output);
-                    if bytes.len() == 1 && (bytes[0] as u8) == 0 {
-                        let _ = resend_tx.send(false);
-                        log::info!("got out bytes 0!!!");
-                        running = false;
+                    let in_bytes: Vec<jbyte> = msg.into().into_iter().map(|it| it as jbyte).collect();
+                    match deliver_to_java(env, &blazeftc_class, &jstr, &mut arr, &in_bytes) {
+                        Ok(java_wants_stop) => {
+                            if java_wants_stop {
+                                let _ = resend_tx.send(false);
+                                log::info!("got out bytes 0!!!");
+                                running = false;
+                            }
+                        }
+                        Err(error) => {
+                            //one failed callback (a java exception, a jni hiccup) must not end this thread: then this
+                            //hub's data would stop reaching java for the rest of the opmode. drop this update and go on
+                            if env.exception_check() {
+                                env.exception_describe();
+                                env.exception_clear();
+                            }
+                            failures += 1;
+                            if failures <= 5 || failures % 100 == 0 {
+                                log::error!("java callback {} failed ({} times): {}", name_for_log, failures, error);
+                            }
+                        }
                     }
                     //so... we shut down if we get a kill channel signal *or* java sends us a [0] array.
                 }
             }
     }
     log::info!("java thread returning dc: {:?}/{:?}", kill_rx.try_recv(), data_rx.try_recv());
+}
+///hands one update to java's BlazeFTC.sendBytes. returns whether java asked us to stop (it returned [0])
+fn deliver_to_java<'local>(env: &mut Env<'local>, blazeftc_class: &JClass, jstr: &JString, arr: &mut JByteArray<'local>, in_bytes: &[jbyte]) -> Result<bool, Error> {
+    //java has always been handed (at least) 40 bytes, so keep that, but grow for bigger data (e.g. octoquad)
+    if in_bytes.len() > arr.len(env)? {
+        let bigger = env.byte_array_from_slice(&vec![0u8; in_bytes.len()])?;
+        //this thread never pops its jni frame, so free local refs we're done with
+        env.delete_local_ref(std::mem::replace(arr, bigger));
+    }
+    arr.set_region(env, 0, in_bytes)?;
+    let output = env.call_static_method(blazeftc_class, jni_str!("sendBytes"),
+            jni_sig!("(Ljava/lang/String;[B)[B"),
+            &[JValue::Object(jstr), JValue::Object(arr)])?
+        .l()?;
+    if output.is_null() {
+        return Ok(false);
+    }
+    let output = JByteArray::cast_local(env, output)?;
+    //only the [0] "stop" answer matters; don't copy anything bigger
+    let stop = match output.len(env) {
+        Ok(1) => {
+            let mut first = [0 as jbyte; 1];
+            output.get_region(env, 0, &mut first).map(|_| first[0] == 0)
+        }
+        Ok(_) => Ok(false),
+        Err(error) => Err(error),
+    };
+    //free it on every path: this thread never pops its jni frame
+    env.delete_local_ref(output);
+    stop
 }

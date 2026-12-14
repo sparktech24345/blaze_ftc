@@ -58,7 +58,8 @@ impl Proxy {
             return false;
         }
         log::trace!("data from java received! ref num:{}", packet.reference_number);
-        let mut lock = self.interceptors.lock().unwrap();
+        //runs for every sdk command: a poisoned lock must not make all of them fail
+        let mut lock = self.interceptors.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut packet = Some(packet);
         for interceptor in lock.iter_mut() {
             if let Some(pack) = packet {
