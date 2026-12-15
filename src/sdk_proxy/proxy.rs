@@ -130,6 +130,10 @@ impl Proxy {
             log::info!("READ - first read! len asked for {}", len);
             if len == 1 {
                 log::info!("READ - evidently FTC reader not locked, not dropping data")
+            } else if len == 4 {
+                //a locked reader asks for exactly 4 (frame bytes + length) at the start of a packet, so it hasn't
+                //seen this packet yet. dropping here desyncs it and loses the response to its in-flight command
+                log::info!("READ - FTC reader locked at a packet start, not dropping data")
             } else if len == 2 {
                 //This should never happen. if they are locked they ask for 4 bytes. just covering bases
                 log::info!(

@@ -97,6 +97,7 @@ where
                 let src = if let Some(it) = get_servo_module_parent(packet.src_module_addr) {
                     it
                 } else {packet.src_module_addr};
+                crate::threads::send::LAST_UART_RECEIVE_MS.store(crate::millis_since_start().max(1), Ordering::SeqCst);
                 if let Some(hub) = LynxHub::get_for_id_careful(src) {
                     hub.notify_receive_packet(&packet);
                 } else {

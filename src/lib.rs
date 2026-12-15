@@ -465,7 +465,7 @@ pub(crate) fn catch_opmode<F>(func: F, name: &str) where F: FnOnce() + UnwindSaf
 }
 static LAST_PANIC_LOG_MS: AtomicU64 = AtomicU64::new(0);
 static SUPPRESSED_PANIC_LOGS: AtomicU64 = AtomicU64::new(0);
-fn millis_since_start() -> u64 {
+pub(crate) fn millis_since_start() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
