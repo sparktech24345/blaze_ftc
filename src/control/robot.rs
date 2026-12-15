@@ -294,9 +294,9 @@ impl Robot {
             return;
         }
         self.last_tick_ms.store(now, Ordering::Relaxed);
-        self.hub_0.resend_servos_if_needed();
+        self.hub_0.resend_outputs_if_needed();
         if let Some(hub) = self.hub_1 {
-            hub.resend_servos_if_needed();
+            hub.resend_outputs_if_needed();
         }
         for (x, handler) in self.hub_0_handlers.iter().chain(self.hub_1_handlers.iter()).enumerate() {
             Self::catch_user_function(|| lock(handler).on_tick(&self), || format!("bulk read handler {} tick", x), &self.telemetry);

@@ -403,9 +403,50 @@ impl CommandData for LynxSetServoEnableCommandData {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub struct LynxSetServoConfigurationCommandData {
+    pub servo: u8,
+    ///pwm frame period in microseconds
+    pub frame_period: u16,
+}
+impl Display for LynxSetServoConfigurationCommandData {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LynxSetServoConfiguration[servo:{},frame_period:{}]", self.servo, self.frame_period)
+    }
+}
+impl Into<Vec<u8>> for LynxSetServoConfigurationCommandData {
+    fn into(self) -> Vec<u8> {
+        let mut v = vec![self.servo];
+        v.extend_from_slice(&self.frame_period.to_le_bytes());
+        v
+    }
+}
+impl CommandData for LynxSetServoConfigurationCommandData {
+    fn to_packet_id(&self) -> u16 {
+        31
+    }
+    fn from_bytes(id: u16, data: &[u8], _: u8) -> Option<Self> {
+        if id == 31 && data.len() == 3 {
+            Some(LynxSetServoConfigurationCommandData { servo: data[0], frame_period: u16::from_le_bytes([data[1], data[2]]) })
+        } else { None }
+    }
+    fn get_bytes_len(&self) -> usize {
+        3
+    }
+}
+
 #[cfg(test)]
 mod servo_pulse_width_tests {
     use super::*;
+
+    #[test]
+    fn servo_configuration_uses_ftc_command_id_and_payload() {
+        let command = LynxSetServoConfigurationCommandData { servo: 2, frame_period: 20000 };
+        assert_eq!(command.to_packet_id(), 31);
+        let payload: Vec<u8> = command.into();
+        assert_eq!(payload, vec![2, 0x20, 0x4e]);
+        assert!(LynxSetServoConfigurationCommandData::from_bytes(31, &payload, 0) == Some(command));
+    }
 
     #[test]
     fn uses_ftc_servo_pulse_width_command_id_and_payload() {

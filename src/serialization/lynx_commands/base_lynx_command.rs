@@ -16,6 +16,7 @@ pub enum LynxCommand {
     LynxSetMotorPowerCommand(LynxSetMotorPowerCommandData),
     LynxSetServoPulseWidthCommand(LynxSetServoPulseWidthCommandData),
     LynxSetServoEnableCommand(LynxSetServoEnableCommandData),
+    LynxSetServoConfigurationCommand(LynxSetServoConfigurationCommandData),
     LynxSetMotorChannelEnableCommand(LynxSetMotorChannelEnableCommandData),
     LynxGetMotorChannelModeCommand(LynxGetMotorChannelModeCommandData),
     LynxGetMotorChannelModeResponse(LynxGetMotorChannelModeResponseData),
@@ -49,6 +50,7 @@ macro_rules! with_command_data {
             LynxCommand::LynxSetMotorPowerCommand($x) => $body,
             LynxCommand::LynxSetServoPulseWidthCommand($x) => $body,
             LynxCommand::LynxSetServoEnableCommand($x) => $body,
+            LynxCommand::LynxSetServoConfigurationCommand($x) => $body,
             LynxCommand::LynxSetMotorChannelEnableCommand($x) => $body,
             LynxCommand::LynxGetMotorChannelModeCommand($x) => $body,
             LynxCommand::LynxGetMotorChannelModeResponse($x) => $body,
@@ -161,6 +163,8 @@ impl LynxCommandData {
             LynxSetServoPulseWidthCommand(cmd)
         } else if let Some(cmd) = LynxSetServoEnableCommandData::from_bytes(id, data, dest_addr) {
             LynxSetServoEnableCommand(cmd)
+        } else if let Some(cmd) = LynxSetServoConfigurationCommandData::from_bytes(id, data, dest_addr) {
+            LynxSetServoConfigurationCommand(cmd)
         } else if let Some(cmd) = LynxSetMotorChannelEnableCommandData::from_bytes(id, data, dest_addr) {
             LynxSetMotorChannelEnableCommand(cmd)
         } else if let Some(cmd) = LynxGetMotorChannelModeCommandData::from_bytes(id, data, dest_addr) {

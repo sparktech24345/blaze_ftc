@@ -10,9 +10,10 @@ use crate::control::hardware::Direction::{Backwards, Forwards};
 use crate::sdk_proxy::proxy::Proxy;
 use crate::serialization::command::Command::LynxCommand;
 use crate::serialization::command_utils::Module;
-use crate::serialization::lynx_commands::base_lynx_command::LynxCommand::{LynxGetBulkDataCommand, LynxGetBulkDataResponse, LynxSetMotorChannelModeCommand, LynxSetMotorPowerCommand, LynxSetServoEnableCommand, LynxSetServoPulseWidthCommand};
+use crate::serialization::lynx_commands::base_lynx_command::LynxCommand::{LynxGetBulkDataCommand, LynxGetBulkDataResponse, LynxSetMotorChannelEnableCommand, LynxSetMotorChannelModeCommand, LynxSetMotorPowerCommand, LynxSetServoConfigurationCommand, LynxSetServoEnableCommand, LynxSetServoPulseWidthCommand};
 use crate::serialization::lynx_commands::base_lynx_command::LynxCommandData;
-use crate::serialization::lynx_commands::lynx_commands::{DcMotorRunMode, DcMotorZeroPowerBehavior, LynxGetBulkDataCommandData, LynxGetBulkDataResponseData, LynxSetMotorChannelModeCommandData, LynxSetMotorPowerCommandData, LynxSetServoEnableCommandData, LynxSetServoPulseWidthCommandData};
+use crate::serialization::lynx_commands::lynx_commands::{DcMotorRunMode, DcMotorZeroPowerBehavior, LynxGetBulkDataCommandData, LynxGetBulkDataResponseData, LynxSetMotorChannelEnableCommandData, LynxSetMotorChannelModeCommandData, LynxSetMotorPowerCommandData, LynxSetServoConfigurationCommandData, LynxSetServoEnableCommandData, LynxSetServoPulseWidthCommandData};
+use crate::telemetry::telemetry::get_allowed_to_send_dangerous_packets;
 use crate::serialization::packet::{Packet, Packets};
 use crate::{HUB_0, HUB_1};
 use crate::sdk_proxy::send_proxy::register_packet;
@@ -51,12 +52,30 @@ fn should_skip_motor_power(
         && !(power == 0 && old_power != 0)
 }
 
+///while a hub keeps flagging "attention required", how often we resend its outputs. the resend's own acks keep
+///reporting the flag, so this also paces the retries until the hub accepts the outputs again
+const ATTENTION_RESEND_INTERVAL: Duration = Duration::from_millis(100);
+
+///a hub sets "attention required" on its acks when its status changed, e.g. a low battery put it in failsafe,
+///which disables every motor channel and servo pwm. the SDK re-enables its outputs then, so blaze must too.
+///resend on every change of the flag (going down = the hub just recovered) and periodically while it stays up
+fn should_resend_for_attention(was: bool, attention: bool, since_last_resend: Duration) -> bool {
+    match (was, attention) {
+        (false, false) => false,
+        (true, true) => since_last_resend >= ATTENTION_RESEND_INTERVAL,
+        _ => true,
+    }
+}
+
 ///servo ports on a control/expansion hub
 pub const SERVO_PORTS: usize = 6;
 ///pulse width range used for servo writes from java (0.0 -> MIN, 1.0 -> MAX). 500-2500us gives the full
 ///range of the team's 360 degree servos; the SDK default is 600-2400us
 const SERVO_PULSE_MIN_US: f32 = 500.0;
 const SERVO_PULSE_MAX_US: f32 = 2500.0;
+///pwm frame period for every servo: the SDK default (PwmControl.PwmRange.usFrameDefault). the team's
+///setPwmRange calls only change the pulse range, never the frame
+const SERVO_FRAME_PERIOD_US: u16 = 20000;
 
 ///maps a servo position (clamped to 0.0..=1.0) to a pulse width in microseconds
 fn servo_pulse_width(position: f64) -> u16 {
@@ -76,6 +95,11 @@ pub struct LynxHub {
     last_servo_positions: Mutex<[f64; SERVO_PORTS]>,
     ///set when a write to this hub was lost; the robot loop's tick then resends the servo positions
     servo_resend_needed: AtomicBool,
+    ///like servo_resend_needed, for the motor channel enables and powers
+    motor_resend_needed: AtomicBool,
+    ///"attention required" from the hub's last ack, see should_resend_for_attention
+    attention_required: AtomicBool,
+    last_attention_resend_ns: AtomicU64,
     ///true = forward
     motor_directions: [AtomicBool; 4],
     motor_zero_power_behaviors: [AtomicU8; 4],
@@ -118,6 +142,9 @@ impl LynxHub {
             servo_enabled: [const { AtomicBool::new(false) }; SERVO_PORTS],
             last_servo_positions: Mutex::new([f64::NAN; SERVO_PORTS]),
             servo_resend_needed: AtomicBool::new(false),
+            motor_resend_needed: AtomicBool::new(false),
+            attention_required: AtomicBool::new(false),
+            last_attention_resend_ns: AtomicU64::new(0),
             motor_directions: [AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true), AtomicBool::new(true)],
             sender: out,
             sdk_proxy,
@@ -160,6 +187,9 @@ impl LynxHub {
         } else { None }
     }
     pub fn notify_receive_packet(&'static self, pack: &Packet) {
+        if let Command::Ack(ack) = &pack.payload_data {
+            self.note_attention(ack.attention_required);
+        }
         if let Some(w) = &self.is_over_rs {
             let token_already_full = match w.0.try_send(()) {
                 Ok(()) => false,
@@ -399,6 +429,7 @@ impl LynxHub {
         for sent_at in &self.last_motor_power_sent_ns {
             sent_at.store(0, Ordering::SeqCst);
         }
+        self.motor_resend_needed.store(false, Ordering::SeqCst);
     }
     ///the SDK disables servo pwm when an opmode stops, so the enable has to be sent again afterwards
     ///called when an opmode starts or stops: forget everything, including what to resend (resending after a stop
@@ -410,39 +441,92 @@ impl LynxHub {
         self.servo_resend_needed.store(false, Ordering::SeqCst);
         *self.last_servo_positions.lock().unwrap_or_else(|it| it.into_inner()) = [f64::NAN; SERVO_PORTS];
     }
-    ///a write to this hub was lost (usb failure): resend motor powers, servo enables and servo positions
+    ///the hub may have dropped our outputs (a lost usb write, or a failsafe after a low battery): resend motor
+    ///channel enables, motor powers, servo enables and servo positions on the robot loop's next tick
     pub fn mark_outputs_lost(&self) {
-        self.invalidate_motor_cache();
+        self.motor_resend_needed.store(true, Ordering::SeqCst);
         for enabled in &self.servo_enabled {
             enabled.store(false, Ordering::SeqCst);
         }
         self.servo_resend_needed.store(true, Ordering::SeqCst);
     }
-    ///called from the robot loop's tick. resends the last servo positions after mark_outputs_lost
-    pub fn resend_servos_if_needed(&'static self) {
-        if !self.servo_resend_needed.swap(false, Ordering::SeqCst) {
+    fn note_attention(&self, attention: bool) {
+        let was = self.attention_required.swap(attention, Ordering::SeqCst);
+        let now_ns = motor_power_clock_ns();
+        let since_last = Duration::from_nanos(now_ns.saturating_sub(self.last_attention_resend_ns.load(Ordering::SeqCst)));
+        if !should_resend_for_attention(was, attention, since_last) {
             return;
         }
-        let positions = *self.last_servo_positions.lock().unwrap_or_else(|it| it.into_inner());
-        if positions.iter().any(|it| it.is_finite()) {
-            let _ = self.send_servo_commands(positions);
+        if was != attention {
+            log::info!("hub {} attention required: {} -> {}, resending outputs", self.module.module_addr, was, attention);
+        }
+        self.last_attention_resend_ns.store(now_ns, Ordering::SeqCst);
+        self.mark_outputs_lost();
+    }
+    ///called from the robot loop's tick. resends what mark_outputs_lost asked for
+    pub fn resend_outputs_if_needed(&'static self) {
+        //after close() the SDK owns the outputs: never re-enable motors it just stopped
+        if !get_allowed_to_send_dangerous_packets() {
+            return;
+        }
+        if self.motor_resend_needed.swap(false, Ordering::SeqCst) {
+            let mut commands = vec![];
+            for (motor, power) in self.last_motor_powers.iter().enumerate() {
+                let power = power.load(Ordering::SeqCst);
+                if power == UNKNOWN_MOTOR_POWER {
+                    continue;//never driven by blaze this opmode, leave it to the SDK
+                }
+                let motor = motor as u8;
+                //same order as the SDK: power first, then enable
+                commands.push(LynxSetMotorPowerCommand(LynxSetMotorPowerCommandData { motor, power: power as i16 }));
+                commands.push(LynxSetMotorChannelEnableCommand(LynxSetMotorChannelEnableCommandData { motor, enabled: true }));
+            }
+            if !commands.is_empty() {
+                let _ = self.send_lynx_commands(commands);
+            }
+        }
+        if self.servo_resend_needed.swap(false, Ordering::SeqCst) {
+            let positions = *self.last_servo_positions.lock().unwrap_or_else(|it| it.into_inner());
+            if positions.iter().any(|it| it.is_finite()) {
+                let _ = self.send_servo_commands(positions);
+            }
+        }
+    }
+    ///sends the commands as one batch, or one by one over RS485 (send_packets refuses batches there)
+    fn send_lynx_commands(&'static self, commands: Vec<crate::serialization::lynx_commands::base_lynx_command::LynxCommand>) -> Option<()> {
+        if self.is_over_rs.is_some() {
+            for command in commands {
+                self.send_lynx_packet(command)?;
+            }
+            Some(())
+        } else {
+            self.send_lynx_packets(commands)
         }
     }
     ///positions are 0.0..=1.0, NaN leaves that servo alone
     pub fn send_servo_commands(&'static self, positions: [f64; SERVO_PORTS]) -> Option<()> {
-        let mut commands = Vec::with_capacity(SERVO_PORTS * 2);
+        let mut commands = Vec::with_capacity(SERVO_PORTS * 3);
         let mut newly_enabled = Vec::new();
         for (servo, position) in positions.iter().enumerate() {
             if !position.is_finite() {
                 continue;
             }
             let servo = servo as u8;
+            let enabling = !self.servo_enabled[servo as usize].load(Ordering::SeqCst);
+            if enabling {
+                //a hub that lost power forgets the frame period the SDK configured at init, and then its
+                //servos stay dead even when enabled. resend it whenever we (re)enable a servo
+                commands.push(LynxSetServoConfigurationCommand(LynxSetServoConfigurationCommandData {
+                    servo,
+                    frame_period: SERVO_FRAME_PERIOD_US,
+                }));
+            }
             //same order as the SDK: position first, then enable, so the servo never jumps to an old position
             commands.push(LynxSetServoPulseWidthCommand(LynxSetServoPulseWidthCommandData {
                 servo,
                 pulse_width: servo_pulse_width(*position),
             }));
-            if !self.servo_enabled[servo as usize].load(Ordering::SeqCst) {
+            if enabling {
                 commands.push(LynxSetServoEnableCommand(LynxSetServoEnableCommandData { servo, enabled: true }));
                 newly_enabled.push(servo as usize);
             }
@@ -450,14 +534,7 @@ impl LynxHub {
         if commands.is_empty() {
             return Some(());
         }
-        if self.is_over_rs.is_some() {
-            //send_packets refuses batches over RS485
-            for command in commands {
-                self.send_lynx_packet(command)?;
-            }
-        } else {
-            self.send_lynx_packets(commands)?;
-        }
+        self.send_lynx_commands(commands)?;
         for servo in newly_enabled {
             self.servo_enabled[servo].store(true, Ordering::SeqCst);
         }
@@ -572,6 +649,16 @@ mod motor_cache_tests {
         //out of range positions are clamped instead of wrapping into a nonsense pulse
         assert_eq!(servo_pulse_width(-3.0), 500);
         assert_eq!(servo_pulse_width(7.0), 2500);
+    }
+
+    #[test]
+    fn outputs_are_resent_when_the_hub_asks_for_attention() {
+        let soon = Duration::from_millis(5);
+        assert!(!should_resend_for_attention(false, false, soon), "nothing happened");
+        assert!(should_resend_for_attention(false, true, soon), "hub just flagged a status change (e.g. failsafe)");
+        assert!(should_resend_for_attention(true, false, soon), "hub just recovered: outputs must come back now");
+        assert!(!should_resend_for_attention(true, true, soon), "still flagged, resent moments ago");
+        assert!(should_resend_for_attention(true, true, ATTENTION_RESEND_INTERVAL), "still flagged: retry");
     }
 
     #[test]

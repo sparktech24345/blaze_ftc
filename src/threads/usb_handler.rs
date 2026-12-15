@@ -48,14 +48,14 @@ pub fn start_usb_write_thread() -> Sender<Packets> {
                 match do_write_thread(env, &blazeftc_class, packets) {
                     Ok(()) => failures.succeeded(),
                     Err(error) => {
-                        //this batch is lost. the usb link only carries the expansion hub, so forget what we think
-                        //its outputs are: the next writes then resend motor powers and servo enables
+                        //this batch is lost. the usb link only carries the expansion hub: the robot loop's next tick
+                        //resends its motor enables and powers and servo enables and positions
                         if let Some(hub) = crate::HUB_1.get() {
                             hub.mark_outputs_lost();
                         }
                         failures.failed(env, "write", &error);
                         //while the link is down the robot keeps queueing writes. never replay those stale commands
-                        //once it's back: drop them, the invalidated caches make the next loop resend current values
+                        //once it's back: drop them, the resend from mark_outputs_lost carries the current values
                         let mut dropped = 0usize;
                         while rx.try_recv().is_ok() {
                             dropped += 1;
@@ -157,6 +157,10 @@ pub fn start_usb_read_thread() -> Receiver<Packet> {
                     Ok(None) => {log::info!("usb read thread derailed!!!"); assume_locked = false;}
                     Ok(Some(it)) => {
                         failures.succeeded();
+                        //the uart read thread does this for the control hub (attention flags, see LynxHub::note_attention)
+                        if let Some(hub) = crate::HUB_1.get() {
+                            hub.notify_receive_packet(&it);
+                        }
                         if tx.send(it).is_err() {
                             log::error!("USB read queue disconnected");
                             usb_link_lost();
