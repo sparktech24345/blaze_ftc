@@ -9,6 +9,7 @@ use jni::errors::{Error};
 use jni::objects::{JClass, JClassLoader, JObject, JString, JValue};
 use jni::refs::Global;
 use jni::strings::JNIStr;
+use crate::opmode_gate::OPMODE_GATE;
 use crate::{catch_opmode, ElapsedTimer, MovingAverage, BLAZEFTC_CLASS, JAVA_VM};
 
 //note: "timer" is mostly pointless debug code sorry
@@ -45,6 +46,13 @@ impl Telemetry {
                     let opmode_manager_class = load_class(env, &class_loader, "com.qualcomm.robotcore.eventloop.opmode.OpModeManagerImpl");
                     log::info!("telemetry got manager class");
                     loop {
+                        if !OPMODE_GATE.is_open() {
+                            //nothing to show and nothing to check between opmodes: sleep until the next one
+                            data.clear();
+                            while rx.try_recv().is_ok() {}
+                            OPMODE_GATE.wait_until_open();
+                            timer.reset_last_sent();
+                        }
                         if running.load(Ordering::SeqCst) && get_allowed_to_send_dangerous_packets() {
                             Telemetry::execute(&rx, &mut data, &mut timer, env, &object, true);
                         } else {

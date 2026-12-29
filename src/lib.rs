@@ -4,6 +4,7 @@ pub mod threads;
 pub mod sdk_proxy;
 pub mod control;
 pub mod telemetry;
+mod opmode_gate;
 pub extern crate crossbeam_channel;
 pub extern crate jni;
 extern crate core;
@@ -23,6 +24,7 @@ use jni::objects::{JByteArray, JClass, JObject, JString};
 use jni::sys::jint;
 
 use crate::serialization::packet::{Packet, Packets};
+use crate::opmode_gate::OPMODE_GATE;
 use crate::threads::{read::generate_read_threads, send::generate_write_threads};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 //use serial2::{CharSize, FlowControl, Parity, SerialPort, Settings, StopBits};
@@ -327,6 +329,7 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_run(
             return Ok(());
         }
         catch_or(|| {
+        OPMODE_GATE.open();
         set_allowed_to_send_dangerous_packets(true);
         //the previous opmode (or the SDK resetting hardware after it) may have changed motor powers behind our back
         [&HUB_0, &HUB_1].into_iter().filter_map(|hub| hub.get()).for_each(|hub| { hub.invalidate_motor_cache(); hub.invalidate_servo_state(); });
@@ -615,6 +618,9 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_sendProperty(
             let key = key.try_to_string(&env)?;
             let value = value.try_to_string(&env)?;
             log::info!("got new property! {}, {}", key, value);
+            //java sends its properties (engageBulkReadAcceleration etc) while an opmode inits. LogiCore already
+            //writes servos and motors in its init loop, before run(), so blaze has to be active from here on
+            OPMODE_GATE.open();
             put_prop(key.clone(), value.clone());
             if get_property_channels().0.send((key, value)).is_err() {
                 log::error!("property handler channel disconnected");
@@ -783,6 +789,7 @@ pub extern "system" fn Java_dev_anygeneric_blazeftc_BlazeFTC_close(mut env: EnvU
     env.with_env(|_| -> Result<_, jni::errors::Error> {
         catch_or(|| {
             log::info!("trying to stop...");
+            OPMODE_GATE.close();
             set_allowed_to_send_dangerous_packets(false);
             SERVO_EPOCH.fetch_add(1, Ordering::SeqCst);
             [&HUB_0, &HUB_1].into_iter().filter_map(|hub| hub.get()).for_each(|hub| { hub.invalidate_motor_cache(); hub.invalidate_servo_state(); });

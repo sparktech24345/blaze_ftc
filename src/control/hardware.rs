@@ -16,6 +16,7 @@ use crate::serialization::lynx_commands::lynx_commands::{DcMotorRunMode, DcMotor
 use crate::telemetry::telemetry::get_allowed_to_send_dangerous_packets;
 use crate::serialization::packet::{Packet, Packets};
 use crate::{HUB_0, HUB_1};
+use crate::opmode_gate::OPMODE_GATE;
 use crate::sdk_proxy::send_proxy::register_packet;
 use crate::sdk_proxy::send_proxy::register_packets;
 use crate::serialization::command::Command;
@@ -288,7 +289,11 @@ impl LynxHub {
         }
     }
     ///Construct and send a Lynx command, returning its message number if it was queued successfully.
+    ///sends nothing while no opmode is active (see OPMODE_GATE)
     pub fn send_lynx_packet(&'static self, lynx_command: crate::serialization::lynx_commands::base_lynx_command::LynxCommand) -> Option<u8> {
+        if !OPMODE_GATE.allows(&lynx_command) {
+            return None;
+        }
         let resp = LynxCommand(LynxCommandData { module: &self.module, command: lynx_command });
         let packet = Packet::new_full(resp, self.module.module_addr, 0, 0, 0);
         log::trace!("lynx writing packet {}", packet);
@@ -376,6 +381,9 @@ impl LynxHub {
             let power = if let Some(it) = power {*it} else {
                 return None;
             };
+            if !OPMODE_GATE.allows_motor_power(power) {
+                return None;
+            }
             let last_power = self.last_motor_powers[i].load(Ordering::SeqCst);
             let now_ns = motor_power_clock_ns();
             let last_sent_ns = self.last_motor_power_sent_ns[i].load(Ordering::SeqCst);
@@ -466,7 +474,7 @@ impl LynxHub {
     ///called from the robot loop's tick. resends what mark_outputs_lost asked for
     pub fn resend_outputs_if_needed(&'static self) {
         //after close() the SDK owns the outputs: never re-enable motors it just stopped
-        if !get_allowed_to_send_dangerous_packets() {
+        if !OPMODE_GATE.is_open() || !get_allowed_to_send_dangerous_packets() {
             return;
         }
         if self.motor_resend_needed.swap(false, Ordering::SeqCst) {
@@ -494,6 +502,10 @@ impl LynxHub {
     }
     ///sends the commands as one batch, or one by one over RS485 (send_packets refuses batches there)
     fn send_lynx_commands(&'static self, commands: Vec<crate::serialization::lynx_commands::base_lynx_command::LynxCommand>) -> Option<()> {
+        //all or nothing: a batch is one unit (e.g. a servo's position and enable)
+        if !commands.iter().all(|it| OPMODE_GATE.allows(it)) {
+            return None;
+        }
         if self.is_over_rs.is_some() {
             for command in commands {
                 self.send_lynx_packet(command)?;

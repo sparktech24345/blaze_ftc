@@ -100,6 +100,9 @@ impl PinpointI2C {
         })
     }
     fn fire_future_read(&self, schedule_time: u64) {
+        if !crate::opmode_gate::OPMODE_GATE.is_open() {
+            return;
+        }
         log::trace!("firing pinpoint future read req");
         let cmd = LynxCommand::LynxI2CReadStatusQueryCommand(LynxI2CReadStatusQueryCommandData {i2c_bus: self.bus});
         let (pack, id) = self.hub.prepare_send_lynx_packet(cmd);

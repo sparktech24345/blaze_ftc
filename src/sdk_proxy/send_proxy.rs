@@ -4,10 +4,7 @@ use std::{panic, thread, vec};
 use std::time::{Duration, Instant};
 use crossbeam_channel::{select, unbounded, Receiver, Sender};
 use crate::sdk_proxy::proxy::IdTransform;
-use crate::serialization::command::Command;
-use crate::serialization::lynx_commands::base_lynx_command::LynxCommand;
 use crate::serialization::packet::{Packet, Packets};
-use crate::telemetry::telemetry::get_allowed_to_send_dangerous_packets;
 
 pub(crate) type MessageList = Mutex<Vec<Instant>>;
 ///message number 0 is reserved by the lynx protocol (the SDK only uses 1..=255), so slot 0 is never handed out
@@ -173,23 +170,4 @@ fn do_proxy(regular_rx: &Receiver<Packets>, ftcsdk_rx: &Receiver<Packet>, curren
         }
     };
     true
-}
-
-fn is_legal(pack: &mut Packet) -> bool {
-    if get_allowed_to_send_dangerous_packets() {
-        return true
-    }
-    match &mut pack.payload_data {
-        Command::LynxCommand(it) => {
-            match &mut it.command {
-                LynxCommand::LynxSetMotorPowerCommand(it) => {
-                    it.power = 0;
-                    true
-                },
-                LynxCommand::LynxSetServoPulseWidthCommand(_) => true,
-                _ => true
-            }
-        }
-        _ => {true}
-    }
 }
